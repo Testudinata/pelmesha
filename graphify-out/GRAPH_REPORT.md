@@ -1,155 +1,196 @@
-# Graph Report - pelmesha  (2026-11-17)
+# Graph Report - pelmesha  (2026-11-27)
 
 ## Corpus Check
-- 18 files · ~57,015 words
+- 23 files · ~66,739 words
 - Verdict: corpus is large enough that graph structure adds value.
-- Unclassified: 5 file(s) not represented in the graph (top: .lock 2, (none) 1, .toml 1)
 
 ## Summary
-- 924 nodes · 1619 edges · 44 communities (13 shown, 31 thin omitted)
-- Extraction: 96% EXTRACTED · 4% INFERRED · 0% AMBIGUOUS · INFERRED: 69 edges (avg confidence: 0.9)
+- 1135 nodes · 2022 edges · 64 communities (19 shown, 45 thin omitted)
+- Extraction: 96% EXTRACTED · 4% INFERRED · 0% AMBIGUOUS · INFERRED: 87 edges (avg confidence: 0.91)
 - Token cost: 0 input · 0 output
 
 ## Community Hubs (Navigation)
-- Architecture & Data Model
-- BaseLoader Abstract Interface
-- DataSet ROI Access API
-- Config Models & Validation
-- Spectral Alignment Algorithms
-- Pipeline Configurator Serialization
-- TestPyPI Publish Workflow
-- Peak Picking Preprocessing
-- DataSource ROI Access
-- Config Serialization Utilities
-- PyPI Publish Workflow
-- Processing Pipeline Orchestration
-- Plotting & Visualization
-- Third-Party Dependencies
+- Spectrum Preprocessing & Peak Picking
+- KDE Integration Tests
+- BaseLoader Spectrum Interface
+- Drawing & Mass-Difference Plots
+- KDE Config Models
+- DataSource API & Config Paths
+- AdaptiveParameter Arithmetic
+- Config Display & Docs Links
 - CDF Loader
-- KDE Peak Picking Kernels
+- Pipeline Function Config Builder
 - imzML Loader
-- Signal Alignment Utilities
-- Changelog Workflow
-- Adaptive Parameter Type
-- KDE m/z Correction
-- HTML Config Rendering
-- Index Segment Utilities
-- LinkedList Array Sync
+- Rust imzML Loader
+- LinkedArray Sync
+- Split-Index Continuous Tests
+- Split-Index Input Normalization
+- Indexator Classes
+- Split-Index Rebalancing Tests
+- Retention-Time Aligner
+- Processing Tests & Warnings
+- Split-Index Budget Params Tests
+- DataSet Container API
+- Split-Index Discontinuous Tests
+- PreparedDataSource Access
 - Multiprocessing Manager
-- Docstring Reference Resolution
-- Parameter Inspection & Binding
-- Configs Base Class
-- DataLoader Factory
-- KDE Distribution Estimation
-- Matplotlib Tick Formatter
-- OpenCode Permissions
-- Pelmesha Package
+- Pipeline Processing Steps
+- KDE Alignment & Utilities
+- Test Suite & Cookbook Helpers
+- Test Fixtures & Helpers
+- Legacy KDE Algorithms
+- Batch Runner & KDE Helpers
+- Config HTML Rendering
+- Config Load & Replace
+- Package Init & Filling Internals
+- Feature Matrix & Mass Diff
+- Docstring Parsing
+- YAML Object Serialization
+- Parameter Inspection & Setting
+- HDF5 Metafile & Loaders
+- Split-Index Test Helpers
+- Batch Flattening Tests
+- PyPI Publish Workflow
+- Changelog Workflow
+- Package Root
+- TestPyPI Publish Workflow
+- Architecture Docs & Core Concepts
+- Multiprocessing Architecture Plan
+- CHANGELOG Automation
 
 ## God Nodes (most connected - your core abstractions)
-1. `Configs` - 50 edges
-2. `DataSet` - 50 edges
-3. `PreparedDataSource` - 47 edges
-4. `DataSource` - 41 edges
-5. `Indexator` - 40 edges
-6. `PipelineConfigurator` - 32 edges
-7. `Pipeline` - 24 edges
-8. `SliceIndexator` - 22 edges
-9. `BaseLoader` - 22 edges
-10. `KDEConfigs` - 21 edges
+1. `DataSet` - 60 edges
+2. `Configs` - 51 edges
+3. `Indexator` - 51 edges
+4. `PreparedDataSource` - 48 edges
+5. `DataSource` - 42 edges
+6. `PipelineConfigurator` - 33 edges
+7. `MultiProcessorManager` - 29 edges
+8. `_make_datasource()` - 27 edges
+9. `KDEConfigs` - 24 edges
+10. `BaseLoader` - 22 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `DataSet (entry point)` --semantically_similar_to--> `DataSet`  [INFERRED] [semantically similar]
-  plans/User_flow_diagramm.md → README.md
-- `DataSet` --semantically_similar_to--> `DataSet`  [INFERRED] [semantically similar]
-  README.md → plans/Architecture_diagramm.md
-- `PreparedDataSource` --semantically_similar_to--> `PreparedDataSource`  [INFERRED] [semantically similar]
-  README.md → plans/Architecture_diagramm.md
+- `ds_kde()` --calls--> `DataSet`  [INFERRED]
+  tests/conftest.py → src/pelmesha/serving.py
 - `Configs` --semantically_similar_to--> `Configs`  [INFERRED] [semantically similar]
   README.md → plans/Architecture_diagramm.md
-- `PipelineConfigurator` --semantically_similar_to--> `PipelineConfigurator`  [INFERRED] [semantically similar]
+- `DataSet` --semantically_similar_to--> `DataSet`  [INFERRED] [semantically similar]
+  README.md → plans/Architecture_diagramm.md
+- `Feature Matrix` --semantically_similar_to--> `feature_matrix()`  [INFERRED] [semantically similar]
+  README.md → plans/Architecture_diagramm.md
+- `Reference Peaks` --semantically_similar_to--> `get_reference_peaks()`  [INFERRED] [semantically similar]
   README.md → plans/Architecture_diagramm.md
 
 ## Import Cycles
-- None detected.
+- 3-file cycle: `src/pelmesha/__init__.py -> src/pelmesha/serving.py -> src/pelmesha/kneading.py -> src/pelmesha/__init__.py`
+- 3-file cycle: `src/pelmesha/__init__.py -> src/pelmesha/cookbook.py -> src/pelmesha/kneading.py -> src/pelmesha/__init__.py`
+- 4-file cycle: `src/pelmesha/__init__.py -> src/pelmesha/serving.py -> src/pelmesha/cookbook.py -> src/pelmesha/kneading.py -> src/pelmesha/__init__.py`
 
 ## Hyperedges (group relationships)
 - **KDE-based Feature Matrix Construction Flow** — plans_architecture_diagramm_peakpick, plans_architecture_diagramm_estimate_peak_density_kde, plans_architecture_diagramm_summerize_kde_mz, plans_architecture_diagramm_apply_kde_mzcorrection, plans_architecture_diagramm_feature_matrix, plans_architecture_diagramm_filter_consensus_peaks [EXTRACTED 1.00]
 - **MSI Data Loading and Metadata Preparation Flow** — plans_architecture_diagramm_dataloader, plans_architecture_diagramm_loader_imzml, plans_architecture_diagramm_loader_cdf, plans_architecture_diagramm_baseloader, plans_architecture_diagramm_per_roi_metadata, plans_architecture_diagramm_datasource [EXTRACTED 1.00]
-- **MultiProcessorManager Concurrency Topology** — plans_multiprocessing_manager_plan_free_ids_queue, plans_multiprocessing_manager_plan_thr_batcher, plans_multiprocessing_manager_plan_batches_queue, plans_multiprocessing_manager_plan_batch_generator, plans_multiprocessing_manager_plan_thr_pool, plans_multiprocessing_manager_plan_thr_writer, plans_multiprocessing_manager_plan_meta_dict [EXTRACTED 1.00]
+- **Tag-Driven Changelog Automation** — _github_workflows_changelog_update_changelog, _github_workflows_changelog_git_cliff_action, _github_workflows_changelog_cliff_toml, _github_workflows_changelog_changelog_md, _github_workflows_changelog_commit_and_push [EXTRACTED 1.00]
+- **Continuous Pool Processing Pipeline** — plans_multiprocessing_manager_plan_multiprocessormanager, plans_multiprocessing_manager_plan_free_ids_queue, plans_multiprocessing_manager_plan_batcher_thread, plans_multiprocessing_manager_plan_batches_queue, plans_multiprocessing_manager_plan_batch_generator, plans_multiprocessing_manager_plan_process_pool, plans_multiprocessing_manager_plan_meta_dict, plans_multiprocessing_manager_plan_writer_thread [EXTRACTED 1.00]
+- **KDE Streaming Batch Pipeline** — plans_multiprocessing_manager_plan_compute_kde, plans_multiprocessing_manager_plan_sample_extraction_thread, plans_multiprocessing_manager_plan_peaklist, plans_multiprocessing_manager_plan_sigma_gap_split, plans_multiprocessing_manager_plan_process_pool_kde, plans_multiprocessing_manager_plan_kde_plots, plans_multiprocessing_manager_plan_hdf5 [INFERRED 0.85]
 
-## Communities (44 total, 31 thin omitted)
+## Communities (64 total, 45 thin omitted)
 
-### Community 0 - "Architecture & Data Model"
-Cohesion: 0.06
-Nodes (56): Apache License 2.0, apply_kde_mzcorrection, Pelmesha Architecture Diagram, BaseLoader (ABC), Configs, Custom User Processing, DataManager.get_loader, DataSet (+48 more)
-
-### Community 1 - "BaseLoader Abstract Interface"
-Cohesion: 0.05
-Nodes (4): BaseLoader, loader_hdf5, loader_imzml_rust, loader_mzxml
-
-### Community 4 - "Spectral Alignment Algorithms"
-Cohesion: 0.06
-Nodes (4): Aligner, format_time(), generate_function(), time_loop()
-
-### Community 6 - "TestPyPI Publish Workflow"
+### Community 1 - "Spectrum Preprocessing & Peak Picking"
 Cohesion: 0.07
-Nodes (29): name, runs-on, steps, name, url, jobs, build, publish-to-testpypi (+21 more)
+Nodes (15): TestPeakpicker, TestProcessingSteps, add_zero_points_to_peaks(), _build_headers(), crop_spectrum(), modify_raw_spectrum(), peakpicker(), preprocess_configuration_base() (+7 more)
 
-### Community 7 - "Peak Picking Preprocessing"
-Cohesion: 0.11
-Nodes (16): add_zero_points_to_peaks(), _build_headers(), crop_spectrum(), _gaussian_filter(), modify_raw_spectrum(), _movaver(), msalign(), peakpicker() (+8 more)
+### Community 14 - "KDE Integration Tests"
+Cohesion: 0.07
+Nodes (6): TestFeatureMatrix, TestKDEEstimate, ds_fm(), ds_peak(), kde_recipe_path(), _total_peaklist_rows()
 
-### Community 9 - "Config Serialization Utilities"
+### Community 16 - "BaseLoader Spectrum Interface"
 Cohesion: 0.08
-Nodes (7): _callable_fallback(), _callable_to_yaml(), _detect_doc_style(), _split_google(), _split_numpy(), _split_rst(), _yaml_to_callable()
+Nodes (3): BaseLoader, loader_hdf5, loader_mzxml
 
-### Community 10 - "PyPI Publish Workflow"
+### Community 4 - "Retention-Time Aligner"
+Cohesion: 0.07
+Nodes (5): Aligner, msalign(), format_time(), generate_function(), time_loop()
+
+### Community 45 - "Processing Tests & Warnings"
+Cohesion: 0.22
+Nodes (4): SuspiciousSpectraCountWarning, TestProcessing_full, TestAudit_Processing, draw_fig()
+
+### Community 7 - "Multiprocessing Manager"
+Cohesion: 0.07
+Nodes (3): JobState, MultiProcessorManager, PartState
+
+### Community 0 - "KDE Alignment & Utilities"
+Cohesion: 0.06
+Nodes (26): _align_kde_mz_grids(), _append(), apply_kde_mzcorrection(), check_xy(), chunking_datasets(), _compute_max(), _compute_max_with_ext_correction(), _consensing_peaks() (+18 more)
+
+### Community 10 - "Test Suite & Cookbook Helpers"
+Cohesion: 0.10
+Nodes (5): assert_kde_compute(), _in_segments_mask(), test_building_metadata(), test_config_changes_prepared_datasource(), test_displaying_dataset()
+
+### Community 12 - "Test Fixtures & Helpers"
+Cohesion: 0.11
+Nodes (16): apply_test_hooks(), counting_in_out(), wrapper(), date_seed(), wrapper(), ds(), ds_kde(), kde_params() (+8 more)
+
+### Community 13 - "Legacy KDE Algorithms"
+Cohesion: 0.11
+Nodes (13): _compute_KDE(), _compute_KDE_old(), _gaussian_filter(), _merge_kde_segments(), _movaver(), peakpicker_legacy(), peakpicking_base(), _prepare_kde_segments() (+5 more)
+
+### Community 19 - "Batch Runner & KDE Helpers"
+Cohesion: 0.13
+Nodes (3): _run_with_file_ids(), _skipped_roi_marker(), _get_kde_func()
+
+### Community 40 - "Docstring Parsing"
+Cohesion: 0.20
+Nodes (5): _detect_doc_style(), _parse_docstring(), _split_google(), _split_numpy(), _split_rst()
+
+### Community 42 - "YAML Object Serialization"
+Cohesion: 0.28
+Nodes (3): _callable_fallback(), _callable_to_yaml(), _yaml_to_callable()
+
+### Community 11 - "PyPI Publish Workflow"
 Cohesion: 0.08
 Nodes (28): name, runs-on, steps, name, url, jobs, build, publish-to-pypi (+20 more)
 
-### Community 15 - "KDE Peak Picking Kernels"
-Cohesion: 0.19
-Nodes (13): _align_kde_mz_grids(), _append(), _compute_max(), _compute_max_with_ext_correction(), _fwhm_interp(), _fwhm_interp_old(), mspeaks_KD(), _peakpicker_core() (+5 more)
-
-### Community 17 - "Signal Alignment Utilities"
-Cohesion: 0.12
-Nodes (6): check_xy(), convert_peak_values_to_index(), del_hdf5(), find_nearest_index(), mspeaks_KD_legacy(), shift()
-
-### Community 18 - "Changelog Workflow"
+### Community 20 - "Changelog Workflow"
 Cohesion: 0.10
 Nodes (20): runs-on, steps, GITHUB_REPO, OUTPUT, jobs, changelog, name, on (+12 more)
 
-### Community 21 - "KDE m/z Correction"
-Cohesion: 0.12
-Nodes (8): apply_kde_mzcorrection(), chunking_datasets(), _consensing_peaks(), _consensus_peaks_summary(), _frequency_filtration(), _nunique_summary(), Peak_assignment(), split_array_by_num_distance()
+### Community 9 - "TestPyPI Publish Workflow"
+Cohesion: 0.07
+Nodes (29): name, runs-on, steps, name, url, jobs, build, publish-to-testpypi (+21 more)
 
-### Community 37 - "KDE Distribution Estimation"
-Cohesion: 0.22
-Nodes (4): _compute_KDE(), segment_probability_distribution(), _set_KDE_X_plot(), split_pdtable_by_peaks_gap()
+### Community 3 - "Architecture Docs & Core Concepts"
+Cohesion: 0.08
+Nodes (44): apply_kde_mzcorrection, BaseLoader (ABC), Configs, DataManager.get_loader, DataSet, DataSource, estimate_peak_density_kde(), feature_matrix() (+36 more)
 
-### Community 40 - "OpenCode Permissions"
+### Community 21 - "Multiprocessing Architecture Plan"
+Cohesion: 0.14
+Nodes (21): Bandwidth Computations, batch_function, Batch Generator from Queue, Batcher Thread (THR_Batcher), batches Queue, _compute_kde, DataSet, estimate_peak_density_kde (+13 more)
+
+### Community 51 - "CHANGELOG Automation"
 Cohesion: 0.40
-Nodes (4): permission, bash, edit, $schema
+Nodes (6): actions/checkout@v4, cliff.toml Configuration, Commit and Push Step, orhun/git-cliff-action@v4, CHANGELOG.md, Update CHANGELOG Workflow
 
 ## Knowledge Gaps
-- **7 isolated node(s):** `pelmesha`, `Custom User Processing`, `apply_kde_mzcorrection`, `Multiprocessing Manager Plan`, `batch_function` (+2 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 440 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **31 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **55 isolated node(s):** `name`, `runs-on`, `name`, `url`, `name` (+50 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 501 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **45 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `Configs` connect `Configs Base Class` to `DataSet ROI Access API`, `Nested Config Updating`, `Pipeline Configurator Serialization`, `Config Parameter Deletion`, `Peak Picking Preprocessing`, `Config Serialization Utilities`, `Third-Party Dependencies`, `Parameter Group Mapping`, `HTML Config Rendering`, `Config Update & Disabling`, `Docstring Reference Resolution`, `Parameter Inspection & Binding`?**
-  _High betweenness centrality (0.139) - this node is a cross-community bridge._
-- **Are the 6 inferred relationships involving `DataSet` (e.g. with `Configs` and `KDEConfigs`) actually correct?**
-  _`DataSet` has 6 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `pelmesha`, `Custom User Processing`, `apply_kde_mzcorrection` to the rest of the system?**
-  _7 weakly-connected nodes found - possible documentation gaps or missing edges._
-- **Should `Architecture & Data Model` be split into smaller, more focused modules?**
-  _Cohesion score 0.06497175141242938 - nodes in this community are weakly interconnected._
-- **Why does `DataSet` connect `DataSet ROI Access API` to `DataSet Source Management`, `DataSet Table Rendering`, `Configs Base Class`, `Config Models & Validation`, `Pipeline Configurator Serialization`, `DataSource ROI Access`, `Processing Pipeline Orchestration`, `Plotting & Visualization`, `Third-Party Dependencies`, `Index Segment Utilities`?**
-  _High betweenness centrality (0.136) - this node is a cross-community bridge._
-- **Are the 6 inferred relationships involving `PreparedDataSource` (e.g. with `Indexator` and `SliceIndexator`) actually correct?**
-  _`PreparedDataSource` has 6 INFERRED edges - model-reasoned connections that need verification._
-- **Should `BaseLoader Abstract Interface` be split into smaller, more focused modules?**
-  _Cohesion score 0.050505050505050504 - nodes in this community are weakly interconnected._
+- **Why does `Indexator` connect `Indexator Classes` to `Spectrum Preprocessing & Peak Picking`, `DataSource API & Config Paths`, `DataSet Container API`, `PreparedDataSource Access`, `Multiprocessing Manager`, `Pipeline Processing Steps`, `Test Suite & Cookbook Helpers`, `Test Fixtures & Helpers`, `BaseLoader Spectrum Interface`, `Drawing & Mass-Difference Plots`, `Batch Runner & KDE Helpers`, `CDF Loader`, `imzML Loader`, `Rust imzML Loader`, `Loader Metadata Queries`, `Split-Index Continuous Tests`, `Split-Index Input Normalization`, `Package Init & Filling Internals`, `DataSet HTML Repr`, `Feature Matrix & Mass Diff`, `Split-Index Rebalancing Tests`, `Processing Tests & Warnings`, `Split-Index Budget Params Tests`?**
+  _High betweenness centrality (0.161) - this node is a cross-community bridge._
+- **Why does `DataSet` connect `DataSet Container API` to `Spectrum Preprocessing & Peak Picking`, `Package Init & Filling Internals`, `Indexator Classes`, `DataSource API & Config Paths`, `DataSet Source Adding`, `PreparedDataSource Access`, `DataSet HTML Repr`, `Pipeline Processing Steps`, `Feature Matrix & Mass Diff`, `Test Suite & Cookbook Helpers`, `Test Fixtures & Helpers`, `KDE Integration Tests`, `Drawing & Mass-Difference Plots`, `KDE Config Models`, `Batch Runner & KDE Helpers`, `Reference Peaks Config`, `Config Display & Docs Links`, `Pipeline Function Config Builder`?**
+  _High betweenness centrality (0.138) - this node is a cross-community bridge._
+- **Why does `Configs` connect `Config Display & Docs Links` to `Config Load & Replace`, `DataSet Container API`, `Test Suite & Cookbook Helpers`, `Parameter Inspection & Setting`, `Legacy KDE Algorithms`, `Docstring Style Setting`, `PipelineConfigurator Updates`, `Batch Runner & KDE Helpers`, `Config Parameter Lookup`, `Method Swap & Class Disable`, `Flat Config Deletion`, `Config HTML Rendering`, `Pipeline Function Config Builder`?**
+  _High betweenness centrality (0.120) - this node is a cross-community bridge._
+- **Are the 8 inferred relationships involving `DataSet` (e.g. with `Configs` and `KDEConfigs`) actually correct?**
+  _`DataSet` has 8 INFERRED edges - model-reasoned connections that need verification._
+- **Are the 2 inferred relationships involving `Configs` (e.g. with `DataSet` and `test_method_swap_and_disable_class()`) actually correct?**
+  _`Configs` has 2 INFERRED edges - model-reasoned connections that need verification._
+- **Are the 17 inferred relationships involving `Indexator` (e.g. with `PreparedDataSource` and `BaseLoader`) actually correct?**
+  _`Indexator` has 17 INFERRED edges - model-reasoned connections that need verification._
+- **Are the 7 inferred relationships involving `PreparedDataSource` (e.g. with `Indexator` and `SliceIndexator`) actually correct?**
+  _`PreparedDataSource` has 7 INFERRED edges - model-reasoned connections that need verification._

@@ -6,6 +6,8 @@ from tqdm.auto import tqdm
 import warnings
 import queue
 import threading
+import heapq
+import sys
 from multiprocessing import Pool, cpu_count
 from itertools import count
 
@@ -301,6 +303,188 @@ def _skipped_roi_marker(payload):
     file_id, roi = payload
     return file_id, roi, None
 
+@dataclass
+class ProgressConfig:
+    """
+    Tunable settings for progress-bar rendering.
+
+    Keeping these values in one object means rendering behaviour can be changed
+    without touching pipeline code (no hardcoded magic numbers).
+
+    Attributes
+    ----------
+    enabled : bool
+        When ``False``, secondary bars are not created at all, but progress is
+        still counted so completion logic keeps working.
+    first_secondary_position : int
+        Lowest terminal row a secondary bar may occupy. It is raised
+        automatically so secondary bars always sit *below* the main bar.
+    max_secondary : int | None
+        Number of persistent secondary bars created up front. ``None`` means
+        "one per CPU" (the natural concurrency bound). Tasks beyond this limit
+        still run and count progress, they just do not get a visible bar.
+    leave_secondary : bool
+        Whether a finished secondary bar stays on screen. ``False`` keeps the
+        block compact by reusing its row for the next bar.
+    dynamic_ncols : bool
+        Let tqdm re-measure the terminal width, preventing line-wrap drift.
+    mininterval : float
+        Minimum seconds between redraws of a single bar (throttling).
+    desc_maxlen : int | None
+        If set, longer descriptions are truncated so a bar never wraps.
+    output_stream : Any
+        Stream used by :meth:`MultiProcessorManager.write` / ``warn``.
+        ``None`` means ``sys.stderr`` (the same stream tqdm bars use).
+    """
+    enabled: bool = True
+    first_secondary_position: int = 1
+    max_secondary: int | None = None
+    leave_secondary: bool = False
+    dynamic_ncols: bool = False
+    mininterval: float = 0.1
+    desc_maxlen: int | None = None
+    output_stream: Any = None
+
+
+def _tqdm_is_notebook() -> bool:
+    """True when ``tqdm.auto`` resolved to the notebook backend."""
+    return getattr(tqdm, "__module__", "").startswith("tqdm.notebook")
+
+
+def _in_jupyter() -> bool:
+    """True when running inside a Jupyter kernel (notebook/lab/VSCode)."""
+    try:
+        from IPython import get_ipython
+        shell = get_ipython()
+    except Exception:
+        return False
+    return shell is not None and type(shell).__name__ == "ZMQInteractiveShell"
+
+
+def _resolve_bar_factory():
+    """
+    Return ``(bar_factory, is_notebook)`` for the current environment.
+
+    In Jupyter, tqdm's ANSI row positioning does not work, so the notebook
+    widget backend is required; otherwise bars would overwrite each other.
+    """
+    if _in_jupyter():
+        try:
+            from tqdm.notebook import tqdm as notebook_tqdm
+            return notebook_tqdm, True
+        except Exception:
+            return tqdm, False
+    return tqdm, _tqdm_is_notebook()
+
+
+class _BarPool:
+    """
+    A fixed set of persistent progress bars, created once and reused.
+
+    Creating a bar lazily for every task is what makes new bars appear *below*
+    the latest printed messages (very visible in notebooks, where ``position``
+    is ignored). Instead, this pool creates all bars up front — before any
+    message is printed — so they form one stable block. A task borrows a bar,
+    resets it, and returns it when done; no new bar is ever created mid-run.
+
+    Parameters
+    ----------
+    size : int
+        Number of bars to create. ``0`` disables rendering entirely.
+    first_position : int
+        Terminal row of the first bar (used only in a real terminal; notebooks
+        ignore positions and stack widgets in creation order).
+    config : ProgressConfig
+        Rendering options.
+    is_notebook : bool
+        When True, positions are not passed to tqdm.
+    """
+
+    def __init__(self, size: int, first_position: int,
+                 config: "ProgressConfig", is_notebook: bool,
+                 bar_factory: Any = None):
+        self._size = max(0, int(size))
+        self._first = max(0, int(first_position))
+        self._config = config
+        self._is_notebook = is_notebook
+        self._bar_factory = bar_factory or tqdm
+        self._bars: list[Any] = []
+        self._free: list[int] = list(range(self._size))
+        self._created = False
+
+    @property
+    def size(self) -> int:
+        return self._size
+
+    @property
+    def active(self) -> int:
+        """Number of bars currently borrowed by a task."""
+        return self._size - len(self._free)
+
+    def ensure_created(self) -> None:
+        """Create every bar once. Call before any output is printed."""
+        if self._created or self._size == 0:
+            return
+        cfg = self._config
+        for i in range(self._size):
+            kwargs = dict(total=0, desc="", unit="batches",
+                          leave=cfg.leave_secondary)
+            if not self._is_notebook:
+                kwargs.update(
+                    dynamic_ncols=cfg.dynamic_ncols,
+                    mininterval=cfg.mininterval,
+                    position=self._first + i,
+                )
+            self._bars.append(self._bar_factory(**kwargs))
+        self._created = True
+
+    def get(self, index: int | None):
+        if index is None or index < 0 or index >= len(self._bars):
+            return None
+        return self._bars[index]
+
+    def acquire(self, total: int, desc: str, unit: str,
+                initial: int = 0) -> int | None:
+        """Borrow the lowest free bar and configure it. None if all busy."""
+        self.ensure_created()
+        if not self._free:
+            return None
+        index = heapq.heappop(self._free)
+        bar = self._bars[index]
+        bar.reset(total=total)
+        if initial:
+            # A task may get its bar after some batches already completed.
+            bar.update(initial)
+        bar.set_description(desc)
+        bar.unit = unit
+        return index
+
+    def update(self, index: int | None, n: int = 1) -> None:
+        bar = self.get(index)
+        if bar is not None:
+            bar.update(n)
+
+    def release(self, index: int | None) -> None:
+        """Return a bar to the pool and clear its label."""
+        if index is None or index < 0 or index >= len(self._bars):
+            return
+        if index in self._free:
+            return
+        bar = self._bars[index]
+        bar.reset(total=0)
+        bar.set_description("")
+        heapq.heappush(self._free, index)
+
+    def close(self) -> None:
+        for bar in self._bars:
+            try:
+                bar.close()
+            except Exception:
+                pass
+        self._bars.clear()
+        self._free = list(range(self._size))
+        self._created = False
+
 
 @dataclass(slots=True)
 class PartState:
@@ -310,6 +494,8 @@ class PartState:
     n_batches: int
     meta: Any = None
     pbar: Any = None
+    bar_index: int | None = None  # index of the borrowed bar in the persistent pool
+    progress: int = 0             # batches reported so far (independent of the bar)
 
 @dataclass(slots=True)
 class JobState:
@@ -334,11 +520,38 @@ class MultiProcessorManager:
         The number of CPUs to use.
     """
 
-    def __init__(self, 
+    def __init__(self,
                  main_bar: tqdm = None,
-                 cpu_count: int = 1):
+                 cpu_count: int = 1,
+                 progress_config: ProgressConfig | None = None):
         self.cpu_count = cpu_count
         self.main_pbar = main_bar
+        self._config = progress_config or ProgressConfig()
+        # Secondary bars must start strictly below the main bar. With the usual
+        # main bar at row 0, the first free row is 1. tqdm stores ``pos=None``
+        # unless a position was given explicitly, so treat that as row 0.
+        if main_bar is None:
+            main_row = -1
+        else:
+            main_row = max(0, getattr(main_bar, "pos", 0) or 0)
+        first_row = max(self._config.first_secondary_position, main_row + 1)
+
+        # In Jupyter, tqdm's ANSI row positioning does not work, so use the
+        # notebook widget backend and reuse the same widgets via reset().
+        self._is_jupyter = _in_jupyter()
+        self._bar_factory, self._is_notebook = _resolve_bar_factory()
+        pool_size = self._config.max_secondary
+        if pool_size is None:
+            pool_size = max(1, cpu_count)
+        if not self._config.enabled or (self._is_jupyter and not self._is_notebook):
+            pool_size = 0
+        self._bars = _BarPool(
+            size=pool_size,
+            first_position=first_row,
+            config=self._config,
+            is_notebook=self._is_notebook,
+            bar_factory=self._bar_factory,
+        )
         self.jobs = {}
         self._jobs_lock = threading.Lock()
         if cpu_count > 1:
@@ -356,6 +569,9 @@ class MultiProcessorManager:
         self._closed = False                    # double-close protection
         
     def __iter__(self):
+        # Create all bars up front, before the batcher can print anything, so
+        # they form one stable block instead of being appended below messages.
+        self._bars.ensure_created()
         self.batcher.start()
         if self.cpu_count > 1:
             for worker, batches in self.batch_generator():
@@ -438,9 +654,9 @@ class MultiProcessorManager:
             job.writer.close()
             job.writer = None
         for part in job.parts.values():
-            if part.pbar is not None:
-                part.pbar.close()
-                part.pbar = None
+            self._bars.release(part.bar_index)
+            part.bar_index = None
+            part.pbar = None
         self.update()
         
     def load_journal(self):
@@ -454,32 +670,44 @@ class MultiProcessorManager:
     def create_secondary_pbar(self,
                                job_id,
                                part_id,
-                               desc: str = "File batches processed", 
+                               desc: str = "File batches processed",
                                unit: str = "batches"):
-        # get free position for bar
-        with tqdm.get_lock():
-            busy = {abs(bar.pos) for bar in tqdm._instances}
-            pos = 0
-            while pos in busy:
-                pos += 1
-        # create secondary progress bar at position "pos"
+        """
+        Create (or recycle) the progress bar for one part of a job.
+
+        The bar gets a stable terminal row from the slot pool, so it always sits
+        *below* the main bar and never drifts when other parts start or finish.
+        If rendering is disabled or the configured limit of concurrent bars is
+        reached, no bar is created, but progress is still tracked by
+        :meth:`secondary_pbar_update`.
+        """
         job = self.jobs.get(job_id, None)
         if job is None:
             raise ValueError(f"Job {job_id} not found")
         part = job.parts.get(part_id, None)
         if part is None:
             raise ValueError(f"Part {part_id} of job {job_id} not found")
-        pbar = part.pbar
-        if pbar is None or pbar.disable or pbar.n >= pbar.total:
-            if pbar is not None and not pbar.disable:
-                pbar.close()
-            part.pbar = tqdm(total=part.n_batches,
-                             desc=desc,
-                             unit=unit,
-                             leave=False,
-                             position=pos)
-        else:
-            raise ValueError("Secondary progress bar already exists")
+
+        cfg = self._config
+        if part.pbar is not None:
+            # A bar may only be replaced once its part has finished.
+            if part.progress < part.n_batches:
+                raise ValueError("Secondary progress bar already exists")
+            self._bars.release(part.bar_index)
+            part.pbar = None
+            part.bar_index = None
+
+        if not cfg.enabled:
+            return
+
+        if cfg.desc_maxlen is not None and len(desc) > cfg.desc_maxlen:
+            keep = max(0, cfg.desc_maxlen - 3)
+            desc = (desc[:keep] + "...") if keep else ""
+
+        index = self._bars.acquire(part.n_batches, desc, unit,
+                                   initial=part.progress)
+        part.bar_index = index
+        part.pbar = self._bars.get(index)
 
     def batch_queue_put(self, item, timeout: float = 0.1) -> bool:
         while not self._cancel.is_set():
@@ -495,21 +723,51 @@ class MultiProcessorManager:
             return None
         with self._id_counter_lock:
             return next(self._id_counter)
+
+    def write(self, message: str = "", *, stream=None) -> None:
+        """
+        Print a line without corrupting the progress bars.
+
+        In a real terminal ``tqdm.write`` clears the bar block, writes the
+        message above it and redraws the bars, so it is safe to call from the
+        batcher thread. In a notebook the bars are widgets: a plain ``print``
+        appends the message *below* them and leaves the bars in place.
+        """
+        text = str(message)
+        if self._is_notebook:
+            # Widgets stay in place; the message is appended below them.
+            print(text, file=stream)
+        else:
+            target = stream if stream is not None else (self._config.output_stream or sys.stderr)
+            tqdm.write(text, file=target)
+
+    def warn(self, message: str) -> None:
+        """Convenience wrapper around :meth:`write` for warnings."""
+        self.write(f"Warning: {message}")
         
     def secondary_pbar_update(self, job_id, part_id, n: int = 1):
+        """
+        Report ``n`` completed batches for a part.
+
+        Progress is always counted, even when no bar was created (rendering
+        disabled or the concurrency limit reached), so the caller can rely on the
+        boolean "part finished" result in every configuration.
+        """
         job = self.jobs.get(job_id)
         if job is None:
             return False
         part = job.parts.get(part_id)
-        if part is None or part.pbar is None:
+        if part is None:
             return False
-        pbar = part.pbar
-        pbar.update(n)
-        if pbar.n >= pbar.total:
-            pbar.close()
-            part.pbar = None
-            return True
-        return False
+
+        part.progress += n
+        if part.bar_index is not None:
+            self._bars.update(part.bar_index, n)
+            if part.progress >= part.n_batches:
+                self._bars.release(part.bar_index)
+                part.bar_index = None
+                part.pbar = None
+        return part.progress >= part.n_batches
     
     def update(self, n: int = 1):
         if self.main_pbar is None:
@@ -537,18 +795,18 @@ class MultiProcessorManager:
                 job.writer.close()
                 job.writer = None
             for part in job.parts.values():
-                if part.pbar is not None:
-                    part.pbar.close()
-                    part.pbar = None
+                self._bars.release(part.bar_index)
+                part.bar_index = None
+                part.pbar = None
         self.jobs.clear()
+        self._bars.close()
 
         if self.main_pbar:
             self.main_pbar.close()
 
         # 3) Closing pool
+        # terminate() kills pending tasks immediately, so an interrupt
+        # (Ctrl+C / KeyboardInterrupt) is not blocked by pool.join()
         if self._pool is not None:
-            if self._batcher_error is not None:
-                self._pool.terminate()
-            else:
-                self._pool.close()
+            self._pool.terminate()
             self._pool.join()

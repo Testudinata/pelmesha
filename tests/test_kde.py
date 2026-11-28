@@ -160,19 +160,21 @@ class TestKDEEstimate:
     собой и с исходными пиклистами, KDE-рецепт сохранён рядом с данными.
     """
 
-    @pytest.fixture(autouse=True)
-    def kde_estimated(self, ds_peak, kde_params):
+    @pytest.fixture(scope="class")
+    @classmethod
+    def kde_estimated(cls, ds_peak, kde_params):
         """Запускает estimate_peak_density_kde один раз на пару (папка, KDE-конфиг)."""
         cfg = KDEConfigs(**kde_params)
-        self.ds = ds_peak
+        # self.ds = ds_peak
         for source in ds_peak.sources.values():
             for roi in list(source.roi_kde_configs):
                 source.roi_kde_configs[roi] = copy.deepcopy(cfg)
         ds_peak.estimate_peak_density_kde(draw=False)
-        yield
+        yield ds_peak
 
-    def test_peaks_density_file_written(self):
-        for name, source in self.ds.sources.items():
+    def test_peaks_density_file_written(self, kde_estimated):
+        ds = kde_estimated
+        for name, source in ds.sources.items():
             density_path = source._datasource.peaks_density_path
             assert os.path.exists(density_path), \
                 f'Peaks density file for {name} does not exist after estimate_peak_density_kde'
@@ -199,9 +201,10 @@ class TestKDEEstimate:
                         assert np.all(np.diff(mz) > 0), \
                             f'KDE m/z grid for {name} roi {roi} is not strictly increasing'
 
-    def test_kde_grid_overlaps_peaklist_mz(self):
+    def test_kde_grid_overlaps_peaklist_mz(self, kde_estimated):
         """Сетка KDE должна перекрываться с диапазоном m/z пиклиста, по которому она построена."""
-        for name, source in self.ds.sources.items():
+        ds = kde_estimated
+        for name, source in ds.sources.items():
             for roi in source.rois:
                 with File(source._datasource.peaks_density_path, "r") as f:
                     mz = f[roi]["mz"][:]
@@ -211,9 +214,10 @@ class TestKDEEstimate:
                     assert mz.min() <= peaklist_mz.max() and mz.max() >= peaklist_mz.min(), \
                         f'KDE grid of {name} roi {roi} does not overlap its peaklist m/z range'
 
-    def test_kde_recipe_dumped(self, kde_params):
+    def test_kde_recipe_dumped(self, kde_params, kde_estimated):
         """estimate_peak_density_kde сохраняет актуальный KDE-рецепт каждого сэмпла."""
-        for name, source in self.ds.sources.items():
+        ds = kde_estimated
+        for name, source in ds.sources.items():
             recipe_path = kde_recipe_path(source, name)
             assert os.path.exists(recipe_path), f'KDE recipe for {name} was not saved'
 
@@ -247,6 +251,10 @@ def ds_fm():
     yield ds
     ds.close()
 
+def _total_peaklist_rows(ds_fm):
+    return sum(source._datasource.peaklists(roi).shape[0]
+                for source in ds_fm.sources.values()
+                for roi in source.rois)
 
 class TestFeatureMatrix:
     """
@@ -255,23 +263,17 @@ class TestFeatureMatrix:
     фильтрации/склейки дубликатов.
     """
 
-    @pytest.fixture(autouse=True)
-    def fm_base(self, ds_fm):
-        self.ds = ds_fm
+    @pytest.fixture(scope="class")
+    @classmethod
+    def fm_base(cls, ds_fm):
         # Без частотной фильтрации и без склейки дубликатов матрица обязана
-        # содержать ровно все строки исходных пиклистов.
-        self.fm = ds_fm.feature_matrix(draw=False, show_stats=False,
+        # содержать ровно все строки исходных пиклистов. 
+        yield ds_fm.feature_matrix(draw=False, show_stats=False,
                                        countf=None, countf_rel=None,
                                        duplicates_drop=False)
-        yield
 
-    def _total_peaklist_rows(self):
-        return sum(source._datasource.peaklists(roi).shape[0]
-                   for source in self.ds.sources.values()
-                   for roi in source.rois)
-
-    def test_feature_matrix_structure(self):
-        fm = self.fm
+    def test_feature_matrix_structure(self, ds_fm, fm_base):
+        fm = fm_base
         assert isinstance(fm, pd.DataFrame) and not fm.empty, \
             'feature_matrix must return a non-empty DataFrame'
         assert isinstance(fm.index, pd.MultiIndex), \
@@ -281,8 +283,8 @@ class TestFeatureMatrix:
 
         presented = set(fm.index.get_level_values("sample"))
         assert presented, 'No samples got into the feature matrix'
-        assert presented <= set(self.ds.sources.keys()), \
-            f'Unexpected samples in the matrix: {presented - set(self.ds.sources.keys())}'
+        assert presented <= set(ds_fm.sources.keys()), \
+            f'Unexpected samples in the matrix: {presented - set(ds_fm.sources.keys())}'
 
         for col in ("mz", "Intensity", "FWHM"):
             assert col in fm.columns, f'Column "{col}" is missing in the feature matrix'
@@ -291,29 +293,30 @@ class TestFeatureMatrix:
             'm/z column contains non-finite or non-positive values'
 
         # Ни одна строка пиклистов не потеряна и не задублирована.
-        assert len(fm) == self._total_peaklist_rows(), \
-            f'feature_matrix has {len(fm)} rows while source peaklists have {self._total_peaklist_rows()}'
+        expected_rows = _total_peaklist_rows(ds_fm)
+        assert len(fm) == expected_rows, \
+            f'feature_matrix has {len(fm)} rows while source peaklists have {expected_rows}'
 
-    def test_duplicates_drop_reduces_rows(self):
+    def test_duplicates_drop_reduces_rows(self, ds_fm, fm_base):
         """Склейка дубликатов не должна увеличивать число строк."""
-        fm_merged = self.ds.feature_matrix(draw=False, show_stats=False,
+        fm_merged = ds_fm.feature_matrix(draw=False, show_stats=False,
                                            countf=None, countf_rel=None,
                                            duplicates_drop=True)
-        assert len(fm_merged) <= len(self.fm)
+        assert len(fm_merged) <= len(fm_base)
 
-    def test_frequency_filtration(self):
+    def test_frequency_filtration(self, ds_fm, fm_base):
         """Частотная фильтрация оставляет подмножество пиков из неотфильтрованной матрицы."""
-        fm_kept = self.ds.feature_matrix(draw=False, show_stats=False,
+        fm_kept = ds_fm.feature_matrix(draw=False, show_stats=False,
                                          countf_rel=0.1, duplicates_drop=False)
-        assert len(fm_kept) <= len(self.fm), \
+        assert len(fm_kept) <= len(fm_base), \
             'Filtration must not add rows'
-        assert set(fm_kept["mz"]) <= set(self.fm["mz"]), \
+        assert set(fm_kept["mz"]) <= set(fm_base["mz"]), \
             'Filtration produced m/z values that are absent in the unfiltered matrix'
 
-    def test_pivot_and_save(self, tmp_path):
+    def test_pivot_and_save(self, ds_fm, tmp_path):
         """Пивот по Intensity + сохранение: parquet матрицы, координат, binning rule и конфига агрегации."""
         save_path = tmp_path / "feature_matrix.parquet"
-        fm = self.ds.feature_matrix(draw=False, show_stats=False,
+        fm = ds_fm.feature_matrix(draw=False, show_stats=False,
                                     countf=None, countf_rel=None,
                                     pivot_values="Intensity",
                                     save_path=str(save_path),
@@ -355,22 +358,22 @@ class TestFeatureMatrix:
         assert cfg_path.exists(), 'Aggregation configs yaml was not saved'
         with open(cfg_path, encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
-        assert set(cfg["samples"].keys()) == set(self.ds.sources.keys()), \
+        assert set(cfg["samples"].keys()) == set(ds_fm.sources.keys()), \
             'Aggregation configs do not list all samples of the dataset'
 
-    def test_missing_peaks_density_raises(self):
-        """feature_matrix должен падать с понятной ошибкой, если peaks-density файлов нет."""
-        ds = DataSet(r"tests\Test_data\imzml_discont")
-        hidden = []
-        try:
-            for source in ds.sources.values():
-                density_path = source._datasource.peaks_density_path
-                if os.path.exists(density_path):
-                    os.rename(density_path, density_path + "_hidden_by_test")
-                    hidden.append(density_path)
-            with pytest.raises(FileNotFoundError):
-                ds.feature_matrix(draw=False, show_stats=False)
-        finally:
-            for path in hidden:
-                os.rename(path + "_hidden_by_test", path)
-        ds.close()
+def test_missing_peaks_density_raises():
+    """feature_matrix должен падать с понятной ошибкой, если peaks-density файлов нет."""
+    ds = DataSet(r"tests\Test_data\imzml_discont")
+    hidden = []
+    try:
+        for source in ds.sources.values():
+            density_path = source._datasource.peaks_density_path
+            if os.path.exists(density_path):
+                os.rename(density_path, density_path + "_hidden_by_test")
+                hidden.append(density_path)
+        with pytest.raises(FileNotFoundError):
+            ds.feature_matrix(draw=False, show_stats=False)
+    finally:
+        for path in hidden:
+            os.rename(path + "_hidden_by_test", path)
+    ds.close()
