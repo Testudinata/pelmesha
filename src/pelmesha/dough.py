@@ -8,7 +8,8 @@ import queue
 import threading
 import heapq
 import sys
-from multiprocessing import Pool, cpu_count
+from multiprocessing import cpu_count
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from itertools import count
 
 class LinkedList(np.ndarray):
@@ -523,6 +524,7 @@ class MultiProcessorManager:
     def __init__(self,
                  main_bar: tqdm = None,
                  cpu_count: int = 1,
+                 max_processing_batches_order: int = 3,
                  progress_config: ProgressConfig | None = None):
         self.cpu_count = cpu_count
         self.main_pbar = main_bar
@@ -555,11 +557,11 @@ class MultiProcessorManager:
         self.jobs = {}
         self._jobs_lock = threading.Lock()
         if cpu_count > 1:
-            self._pool = Pool(self.cpu_count)
+            self._pool = ProcessPoolExecutor(self.cpu_count)
         else:
             self._pool = None
         self.batcher = None
-        self._batch_queue = queue.Queue(maxsize = 3)
+        self._batch_queue = queue.Queue(maxsize = max_processing_batches_order)
 
         self._id_counter = count()
         self._id_counter_lock = threading.Lock()
@@ -573,12 +575,48 @@ class MultiProcessorManager:
         # they form one stable block instead of being appended below messages.
         self._bars.ensure_created()
         self.batcher.start()
-        if self.cpu_count > 1:
-            for worker, batches in self.batch_generator():
-                yield from self._pool.imap_unordered(worker, batches)
+        if self._pool is not None:
+            tasks = set()
+            try:
+                batch = self._batch_queue.get()
+                if batch is None:
+                    if self._batcher_error is not None:
+                        raise RuntimeError("batcher thread failed") from self._batcher_error
+                    else:
+                        raise ValueError("First batch is None")
+                partial_function, batches = batch
+                tasks = {self._pool.submit(partial_function, b) for b in batches}
+                while True:
+                    if batch is not None:
+                        try:
+                            batch = self._batch_queue.get(timeout=0.1)
+                        except queue.Empty:
+                            if self._batcher_error is not None:
+                                raise RuntimeError("batcher thread failed") from self._batcher_error
+                            batch = False
+                    if batch is not None and batch:
+                        partial_function, batches = batch
+                        # partial_function, batches = next(self.batch_generator())
+                        tasks.update({self._pool.submit(partial_function, b) for b in batches})
+
+                    done, tasks = wait(tasks, return_when=FIRST_COMPLETED)
+                    for task in done:
+                        yield task.result()
+                    if self._cancel.is_set() or (batch is None and len(tasks) == 0):
+                        if self._batcher_error is not None:
+                            raise RuntimeError("batcher thread failed") from self._batcher_error
+                        break
+            except GeneratorExit:
+                self._cancel.set()
+                for t in tasks: t.cancel()
+                raise
+            except BaseException:
+                self._cancel.set()                # останавливаем батчер
+                for t in tasks: t.cancel()
+                raise
         else:
-            for partial_function, batch in self.batch_generator(): 
-                for b in batch:
+            for partial_function, batches in self.batch_generator(): 
+                for b in batches:
                     yield partial_function(b) 
     
     def _batcher_runner(self, target, args, kwargs):
@@ -808,5 +846,5 @@ class MultiProcessorManager:
         # terminate() kills pending tasks immediately, so an interrupt
         # (Ctrl+C / KeyboardInterrupt) is not blocked by pool.join()
         if self._pool is not None:
-            self._pool.terminate()
-            self._pool.join()
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None

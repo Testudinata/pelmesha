@@ -798,6 +798,8 @@ class DataSet:
     def estimate_peak_density_kde(self, 
                                   sample_name: list | str | None = None,
                                   free_cpus: int = 1,
+                                  max_processing_batches_order: int = 3,
+                                  max_secondary_pbars: int = 3,
                                   draw: bool = True,
                                   draw_borders: float = 1.5) -> None:
         """
@@ -834,6 +836,8 @@ class DataSet:
 
         Pipeline(self).estimate_peak_density_kde(sample_name=sample_name,
                                                 free_cpus=free_cpus,
+                                                max_processing_batches_order=max_processing_batches_order,
+                                                max_secondary_pbars=max_secondary_pbars,
                                                 draw=draw,
                                                 draw_borders=draw_borders)
     
@@ -2476,7 +2480,9 @@ class Pipeline:
                 sample_name: str | list[str] | None = None,
                 allowed_indices: np.ndarray | None = None,
                 allowed_coords: list[dict] | dict | None = None,
-                free_cpus: int = 1, 
+                free_cpus: int = 1,
+                max_processing_batches_order: int = 3,
+                max_secondary_pbars: int = 2, 
                 draw: bool = False, 
                 draw_mz_range: tuple[float, float] | None = None,
                 draw_spectrum_idx: int | None = None,
@@ -2526,8 +2532,11 @@ class Pipeline:
         cpu_num = max(1, cpu_count() - free_cpus)
         
         main_pbar = tqdm(total=len(sample_name), desc="Samples progress", unit="sample")
-        pbar_conf = ProgressConfig(max_secondary=1)
-        mp_man = MultiProcessorManager(main_pbar, cpu_num, pbar_conf)
+        pbar_conf = ProgressConfig(max_secondary=max_secondary_pbars)
+        mp_man = MultiProcessorManager(main_pbar, 
+                                       cpu_num,
+                                       max_processing_batches_order, 
+                                       pbar_conf)
         mp_man.set_batching_thread(Pipeline._datasources_batcher,
                                    self.ds, 
                                    sample_name, 
@@ -2618,6 +2627,8 @@ class Pipeline:
                  allowed_indices: np.ndarray | None = None,
                  allowed_coords: np.ndarray | None = None,
                  free_cpus: int = 1,
+                 max_processing_batches_order: int = 3,
+                 max_secondary_pbars: int = 2,
                  draw: bool = False,
                  draw_mz_range: tuple[float, float] | None = None,
                  draw_max_sources: int| None = 10,
@@ -2669,8 +2680,11 @@ class Pipeline:
         cpu_num = max(1, cpu_count() - free_cpus)
 
         main_pbar = tqdm(total=len(sample_name), desc="Samples peakpicking", unit="sample")
-        pbar_conf = ProgressConfig(max_secondary=1)
-        mp_man = MultiProcessorManager(main_pbar, cpu_num, pbar_conf)
+        pbar_conf = ProgressConfig(max_secondary=max_secondary_pbars)
+        mp_man = MultiProcessorManager(main_pbar, 
+                                       cpu_num, 
+                                       max_processing_batches_order,
+                                       pbar_conf)
         mp_man.set_batching_thread(Pipeline._datasources_batcher,
                                    self.ds, 
                                    sample_name, 
@@ -2827,6 +2841,8 @@ class Pipeline:
     def estimate_peak_density_kde(self,
                                   sample_name: str | list[str] | None = None,
                                   free_cpus: int = 1,
+                                  max_processing_batches_order: int = 3,
+                                  max_secondary_pbars: int = 3,
                                   draw: bool = True,
                                   draw_borders: float = 1.5,
                                   draw_max_sources: int | None = 10):
@@ -2881,8 +2897,11 @@ class Pipeline:
         cpu_num = max(1, cpu_count() - free_cpus)
 
         main_pbar = tqdm(total=len(sample_name), desc="Samples peak density estimates", unit="sample")
-        pbar_conf = ProgressConfig(max_secondary=1)
-        mp_man = MultiProcessorManager(main_pbar, cpu_num, pbar_conf)
+        pbar_conf = ProgressConfig(max_secondary=max_secondary_pbars)
+        mp_man = MultiProcessorManager(main_pbar, 
+                                       cpu_num, 
+                                       max_processing_batches_order, 
+                                       pbar_conf)
         mp_man.set_batching_thread(Pipeline._peaklists_batcher,
                                    self.ds,
                                    sample_name)
