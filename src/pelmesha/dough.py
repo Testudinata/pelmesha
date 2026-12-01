@@ -561,6 +561,7 @@ class MultiProcessorManager:
         else:
             self._pool = None
         self.batcher = None
+        # self._max_jobs = max_processing_batches_order
         self._batch_queue = queue.Queue(maxsize = max_processing_batches_order)
 
         self._id_counter = count()
@@ -575,6 +576,7 @@ class MultiProcessorManager:
         # they form one stable block instead of being appended below messages.
         self._bars.ensure_created()
         self.batcher.start()
+        tasks_limit = self.cpu_count * 2
         if self._pool is not None:
             tasks = set()
             try:
@@ -587,17 +589,17 @@ class MultiProcessorManager:
                 partial_function, batches = batch
                 tasks = {self._pool.submit(partial_function, b) for b in batches}
                 while True:
-                    if batch is not None:
+                    if len(tasks) <= tasks_limit and batch is not None:
                         try:
                             batch = self._batch_queue.get(timeout=0.1)
                         except queue.Empty:
                             if self._batcher_error is not None:
                                 raise RuntimeError("batcher thread failed") from self._batcher_error
                             batch = False
-                    if batch is not None and batch:
-                        partial_function, batches = batch
-                        # partial_function, batches = next(self.batch_generator())
-                        tasks.update({self._pool.submit(partial_function, b) for b in batches})
+                        if batch is not None and batch:
+                            partial_function, batches = batch
+                            # partial_function, batches = next(self.batch_generator())
+                            tasks.update({self._pool.submit(partial_function, b) for b in batches})
 
                     done, tasks = wait(tasks, return_when=FIRST_COMPLETED)
                     for task in done:
