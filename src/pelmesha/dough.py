@@ -189,15 +189,35 @@ class AdaptiveParameter():
     value.
     """
     def __init__(self, parameter, adaptation_rule):
+        """Initialise the adaptive parameter.
+
+        Parameters
+        ----------
+        parameter : Any
+            Base value used before the adaptation rule is applied.
+        adaptation_rule : callable
+            Callable that receives the base *parameter* (plus any extra
+            positional arguments passed to :meth:`__call__`) and returns the
+            resolved ``implicit`` value.
+        """
         self.parameter = parameter
         self.adaptation_rule = adaptation_rule
         self.implicit = None
     def __index__(self):
+        """Return the current ``implicit`` value (or the base parameter if unset)."""
         return self.implicit if self.implicit is not None else self.parameter
     def __repr__(self):
+        """Return a string of the resolved ``implicit`` value or the base parameter."""
         return f"{self.implicit}" if self.implicit is not None else f"{self.parameter}"
 
     def __call__(self, *args, **kwargs):
+        """Resolve and return the implicit value by applying the adaptation rule.
+
+        If the currently resolved value is callable and keyword arguments are
+        supplied, the call is forwarded to it. Otherwise the adaptation rule is
+        applied to the base parameter (when callable), or the base parameter is
+        returned unchanged.
+        """
         if callable(self.implicit) and kwargs: # TODO: weakspot with kwargs
             return self.implicit(*args, **kwargs)
         if callable(self.adaptation_rule):
@@ -206,40 +226,59 @@ class AdaptiveParameter():
             self.implicit = self.parameter
         return self.implicit
     def __len__(self):
+        """Return the length of the resolved value, or a boolean-like size.
+
+        Returns ``True`` when the resolved value is callable and ``False`` when
+        it is ``None``; otherwise the length of the resolved value.
+        """
         if callable(self.implicit): # TODO: weakspot for None len
             return True
         elif self.implicit is None:
             return False
         return len(self.implicit)
     def __array__(self):
+        """Convert the resolved ``implicit`` value to a NumPy array."""
         return np.array(self.implicit)
     # Arithmetic operations
     def __add__(self, other):
+        """Add *other* to the resolved value."""
         return self.implicit + other
     def __sub__(self, other):
+        """Subtract *other* from the resolved value."""
         return self.implicit  - other
     def __mul__(self, other):
+        """Multiply the resolved value by *other*."""
         return self.implicit * other
     def __truediv__(self, other):
+        """Divide the resolved value by *other*."""
         return self.implicit / other
     def __floordiv__(self, other):
+        """Floor-divide the resolved value by *other*."""
         return self.implicit // other
     def __mod__(self, other):
+        """Return the resolved value modulo *other*."""
         return self.implicit % other
     def __pow__(self, other):
+        """Raise the resolved value to the power *other*."""
         return self.implicit ** other
     # Comparison operations
     def __eq__(self, other):
+        """Return whether the resolved value equals *other*."""
         return self.implicit == other
     def __ne__(self, other):
+        """Return whether the resolved value differs from *other*."""
         return self.implicit != other
     def __lt__(self, other):
+        """Return whether the resolved value is less than *other*."""
         return self.implicit < other
     def __le__(self, other):
+        """Return whether the resolved value is less than or equal to *other*."""
         return self.implicit <= other
     def __gt__(self, other):
+        """Return whether the resolved value is greater than *other*."""
         return self.implicit > other
     def __ge__(self, other):
+        """Return whether the resolved value is greater than or equal to *other*."""
         return self.implicit >= other
     
 # Indexers
@@ -254,6 +293,24 @@ class Indexator(np.ndarray):
     :raises ValueError: If a 1-D array does not have exactly 2 elements.
     """
     def __new__(cls, idxs):
+        """Create an :class:`Indexator` from index segments.
+
+        Parameters
+        ----------
+        idxs : array_like
+            Index segments as a 2-D array of shape ``(n, 2)`` or a 1-D array
+            of length 2. Values are cast to ``int64``.
+
+        Returns
+        -------
+        Indexator
+            A view of the supplied segments.
+
+        Raises
+        ------
+        ValueError
+            If a 1-D input does not contain exactly two elements.
+        """
         if not isinstance(idxs, np.ndarray):
             idxs = np.array(idxs, dtype=np.int64)
         if len(idxs.shape) == 1:
@@ -262,6 +319,19 @@ class Indexator(np.ndarray):
             idxs = idxs[np.newaxis, :]
         return np.asarray(idxs, dtype=np.int64).view(cls)
     def __getitem__(self, index):
+        """Index the segments, preserving the :class:`Indexator` type for 2-D results.
+
+        Parameters
+        ----------
+        index : int, slice, or array_like
+            Index specification applied to the underlying segment array.
+
+        Returns
+        -------
+        Indexator, ndarray, or scalar
+            A 2-D result is returned as an :class:`Indexator`; rows, columns and
+            scalars are returned as plain NumPy objects.
+        """
         res = super().__getitem__(index)
         
         # If the result is a 2-D matrix, return it as an Indexator.
@@ -284,6 +354,7 @@ class Indexator(np.ndarray):
             full_size += np.diff(segment)
         return full_size[0]
     def __iter__(self):
+        """Yield every individual index contained in the segments."""
         for start, end in self.view(np.ndarray):
             yield from range(start, end)
 class SliceIndexator(Indexator):
@@ -294,13 +365,42 @@ class SliceIndexator(Indexator):
     :type idxs: np.ndarray or list
     """
     def __iter__(self):
+        """Yield a ``slice(start, end)`` for each stored segment."""
         for start, end in self.view(np.ndarray):
             yield slice(start, end)
 
 def _run_with_file_ids(func, file_ids, *args, **kwargs):
+    """Run *func* and return ``(file_id, roi, result)``.
+
+    Parameters
+    ----------
+    func : callable
+        Function to execute.
+    file_ids : tuple
+        ``(file_id, roi)`` identifying the source being processed.
+    *args, **kwargs
+        Forwarded to *func*.
+
+    Returns
+    -------
+    tuple
+        ``(file_id, roi, func(*args, **kwargs))``.
+    """
     file_id, roi = file_ids
     return file_id, roi, func(*args, **kwargs)
 def _skipped_roi_marker(payload):
+    """Return a ``(file_id, roi, None)`` marker for a skipped ROI.
+
+    Parameters
+    ----------
+    payload : tuple
+        ``(file_id, roi)`` pair for the skipped source.
+
+    Returns
+    -------
+    tuple
+        ``(file_id, roi, None)`` signalling that no result was produced.
+    """
     file_id, roi = payload
     return file_id, roi, None
 
@@ -404,6 +504,21 @@ class _BarPool:
     def __init__(self, size: int, first_position: int,
                  config: "ProgressConfig", is_notebook: bool,
                  bar_factory: Any = None):
+        """Initialise the pool of reusable progress bars.
+
+        Parameters
+        ----------
+        size : int
+            Number of persistent bars to manage. ``0`` disables rendering.
+        first_position : int
+            Terminal row of the first bar (ignored in notebooks).
+        config : ProgressConfig
+            Rendering options shared by every bar.
+        is_notebook : bool
+            When ``True``, positions are not passed to tqdm.
+        bar_factory : callable, optional
+            Factory used to create bars; defaults to :data:`tqdm`.
+        """
         self._size = max(0, int(size))
         self._first = max(0, int(first_position))
         self._config = config
@@ -415,6 +530,7 @@ class _BarPool:
 
     @property
     def size(self) -> int:
+        """Number of persistent bars managed by the pool."""
         return self._size
 
     @property
@@ -440,6 +556,7 @@ class _BarPool:
         self._created = True
 
     def get(self, index: int | None):
+        """Return the bar at *index*, or ``None`` if it does not exist."""
         if index is None or index < 0 or index >= len(self._bars):
             return None
         return self._bars[index]
@@ -461,6 +578,7 @@ class _BarPool:
         return index
 
     def update(self, index: int | None, n: int = 1) -> None:
+        """Advance the bar at *index* by *n* steps (no-op if missing)."""
         bar = self.get(index)
         if bar is not None:
             bar.update(n)
@@ -477,6 +595,7 @@ class _BarPool:
         heapq.heappush(self._free, index)
 
     def close(self) -> None:
+        """Close every bar and reset the pool to its initial state."""
         for bar in self._bars:
             try:
                 bar.close()
@@ -526,6 +645,19 @@ class MultiProcessorManager:
                  cpu_count: int = 1,
                  max_processing_batches_order: int = 3,
                  progress_config: ProgressConfig | None = None):
+        """Initialise the multi-processor manager.
+
+        Parameters
+        ----------
+        main_bar : tqdm, optional
+            Main progress bar updated once per completed job part.
+        cpu_count : int, optional
+            Number of worker processes (``1`` runs in-process).
+        max_processing_batches_order : int, optional
+            Maximum number of pending batches buffered in the queue.
+        progress_config : ProgressConfig, optional
+            Rendering options for the secondary progress bars.
+        """
         self.cpu_count = cpu_count
         self.main_pbar = main_bar
         self._config = progress_config or ProgressConfig()
@@ -572,6 +704,16 @@ class MultiProcessorManager:
         self._closed = False                    # double-close protection
         
     def __iter__(self):
+        """Iterate over completed batches, running them in-process or via a pool.
+
+        Yields
+        ------
+        Any
+            Results produced by the batcher's partial functions. With
+            ``cpu_count > 1`` work is dispatched to a
+            :class:`~concurrent.futures.ProcessPoolExecutor`; otherwise batches
+            are executed sequentially in the current process.
+        """
         # Create all bars up front, before the batcher can print anything, so
         # they form one stable block instead of being appended below messages.
         self._bars.ensure_created()
@@ -622,6 +764,12 @@ class MultiProcessorManager:
                     yield partial_function(b) 
     
     def _batcher_runner(self, target, args, kwargs):
+        """Run the batching *target* in a worker thread.
+
+        Captures any exception raised by *target* into ``self._batcher_error``
+        and signals cancellation so the consumer can re-raise it. A ``None``
+        sentinel is always pushed onto the queue on exit.
+        """
         try:
             target(self, *args, **kwargs)
         except BaseException as e:
@@ -632,16 +780,38 @@ class MultiProcessorManager:
                 self._batch_queue.put_nowait(None)
             except queue.Full:
                 pass
-    def set_batching_thread(self, 
+    def set_batching_thread(self,
                               batching_function: callable,
                               *args,
                               **kwargs):
+        """Create and configure the daemon thread that produces batches.
+
+        Parameters
+        ----------
+        batching_function : callable
+            Function invoked as ``batching_function(manager, *args, **kwargs)``
+            to feed batches into the queue.
+        *args, **kwargs
+            Extra arguments forwarded to *batching_function*.
+        """
         self.batcher = threading.Thread(
             target=self._batcher_runner, 
             args=(batching_function, args, kwargs),
             daemon=True)
 
     def batch_generator(self):
+        """Yield batches from the queue until the sentinel or batcher exit.
+
+        Yields
+        ------
+        tuple
+            ``(partial_function, batches)`` produced by the batching thread.
+
+        Raises
+        ------
+        RuntimeError
+            If the batching thread failed.
+        """
         while True:
             if self._batcher_error is not None:
                 raise RuntimeError("batcher thread failed") from self._batcher_error
@@ -659,12 +829,37 @@ class MultiProcessorManager:
             yield batch
 
     def register_job(self, job_id: int, n_parts: int, meta=None) -> None:
+        """Register a new job with *n_parts* parts and optional metadata.
+
+        Raises
+        ------
+        ValueError
+            If *job_id* is already registered.
+        """
         with self._jobs_lock:
             if job_id in self.jobs:
                 raise ValueError(f"job {job_id} already registered")
             self.jobs[job_id] = JobState(n_parts=n_parts, meta=meta)
 
     def add_part(self, job_id: int, part_id, n_batches: int, meta: Any = None) -> None:
+        """Add a part to a registered job.
+
+        Parameters
+        ----------
+        job_id : int
+            Identifier of the parent job.
+        part_id : Any
+            Identifier of the part within the job.
+        n_batches : int
+            Number of batches the part is expected to produce.
+        meta : Any, optional
+            Arbitrary metadata associated with the part.
+
+        Raises
+        ------
+        ValueError
+            If *job_id* has not been registered.
+        """
         with self._jobs_lock:
             job = self.jobs.get(job_id)
             if job is None:
@@ -687,6 +882,7 @@ class MultiProcessorManager:
         return job.done == job.n_parts
     
     def release_job(self, job_id: int) -> None:
+        """Remove a job, closing its writer and returning its progress bars."""
         job = self.jobs.pop(job_id, None)
         if job is None:
             return
@@ -700,12 +896,16 @@ class MultiProcessorManager:
         self.update()
         
     def load_journal(self):
+        """Load the processing journal (reserved for future use)."""
         pass
     def create_journal(self):
+        """Create a new processing journal (reserved for future use)."""
         pass
     def add_to_journal(self):
+        """Append an entry to the processing journal (reserved for future use)."""
         pass
     def delete_journal(self):
+        """Delete the processing journal (reserved for future use)."""
         pass
     def create_secondary_pbar(self,
                                job_id,
@@ -750,6 +950,21 @@ class MultiProcessorManager:
         part.pbar = self._bars.get(index)
 
     def batch_queue_put(self, item, timeout: float = 0.1) -> bool:
+        """Put *item* on the batch queue, retrying while the queue is full.
+
+        Parameters
+        ----------
+        item : Any
+            Item to enqueue.
+        timeout : float, optional
+            Seconds to wait between attempts.
+
+        Returns
+        -------
+        bool
+            ``True`` when the item was enqueued, ``False`` if cancellation was
+            requested first.
+        """
         while not self._cancel.is_set():
             try:
                 self._batch_queue.put(item, timeout=timeout)
@@ -759,6 +974,7 @@ class MultiProcessorManager:
         return False
     
     def get_id(self):
+        """Return the next monotonically increasing id, or ``None`` if cancelled."""
         if self._cancel.is_set():
             return None
         with self._id_counter_lock:
@@ -810,6 +1026,13 @@ class MultiProcessorManager:
         return part.progress >= part.n_batches
     
     def update(self, n: int = 1):
+        """Advance the main progress bar by *n* steps.
+
+        Raises
+        ------
+        ValueError
+            If the progress exceeds the configured total.
+        """
         if self.main_pbar is None:
             return
         main_pbar = self.main_pbar
@@ -818,6 +1041,10 @@ class MultiProcessorManager:
             raise ValueError("Main progress exceeded total num of batches") # TODO - пока для дебагинга
     
     def close(self):
+        """Shut down the manager, stopping the batcher and releasing resources.
+
+        The operation is idempotent: subsequent calls are no-ops.
+        """
         if self._closed:
             return
         self._closed = True

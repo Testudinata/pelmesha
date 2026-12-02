@@ -5,7 +5,6 @@ from pelmesha.kneading import _compute_KDE, FWHM_TO_SIGMA_FACTOR, _get_kde_func,
 from pelmesha.utensils import _summerize_kde_mz, _consensing_peaks, apply_kde_mzcorrection, _frequency_filtration, _consensus_peaks_summary, show_df, _nunique_summary, _index_to_segment, mspeaks_KD
 from sklearn.preprocessing import normalize
 from itertools import pairwise
-import pyarrow.parquet as pq
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -149,6 +148,9 @@ class DataSet:
             Processing configs to apply. Default ``None``.
         kde_configs : KDEConfigs | dict[str, KDEConfigs] | None, optional
             KDE configs to apply. Default ``None``.
+        rebuild_metadata : bool, optional
+            Force re-creation of the reference metadata even if it already
+            exists. Default ``False``.
         draw_mz_discretization : bool, optional
             Whether to draw the interpolation result of the m/z scale
             discretization while (re)building metadata. Default ``False``.
@@ -217,6 +219,16 @@ class DataSet:
         return_weight : bool, optional
             Whether to store the occurrence weights of selected peaks
             (default ``True``).
+        return_width : bool, optional
+            Whether to store the width (FWHM) of the selected peaks
+            (default ``True``).
+        pdf_fwhm_merge_factor : float, optional
+            Merge factor applied to the FWHM when building the peak density
+            and selecting reference peaks (default ``0.85``).
+        allowed_indices : np.ndarray | None, optional
+            Restrict peak picking to these ROI index segments (default ``None``).
+        allowed_coords : list[dict] | dict | None, optional
+            Restrict peak picking to these coordinates (default ``None``).
         free_cpus : int, optional
             Number of CPUs to reserve for other tasks (default ``1``).
         Ram_GB_limit : float, optional
@@ -543,7 +555,31 @@ class DataSet:
 
     def _add_single_source(self, path, config = None, kde_configs = None, rebuild_metadata = False,
                            draw_mz_discretization: bool = False, **kwargs):
-        """Internal: add a single source with duplicate protection."""
+        """Internal: add a single source with duplicate protection.
+
+        Parameters
+        ----------
+        path : str
+            Path to the data file to add.
+        config : dict | str | PipelineConfigurator | None, optional
+            Processing config for the new source. Default ``None``.
+        kde_configs : KDEConfigs | dict | None, optional
+            KDE configs for the new source. Default ``None``.
+        rebuild_metadata : bool, optional
+            Force re-creation of the metadata file. Default ``False``.
+        draw_mz_discretization : bool, optional
+            Whether to draw the m/z discretization diagnostic plots while
+            (re)building metadata. Default ``False``.
+        **kwargs
+            Additional overrides forwarded to the ``PreparedDataSource``.
+
+        Raises
+        ------
+        FileNotFoundError
+            If *path* does not exist.
+        ValueError
+            If a sample with the same derived name already exists.
+        """
         if not os.path.exists(path):
             raise FileNotFoundError(f"Source path does not exist: {path}")
         sample_name = os.path.splitext(os.path.basename(path))[0]
@@ -607,10 +643,19 @@ class DataSet:
             If ``None``, uses ``['.imzML', '.mzXML', '.cdf']``.
         :param config: Config to apply to all discovered sources. If ``None``, each source
             will try to load its own saved config.
+        :param kde_configs: KDE configs to apply to all discovered sources.
+        :param rebuild_metadata: Force re-creation of the metadata files even
+            if they already exist. Default ``False``.
+        :param draw_mz_discretization: Whether to draw the m/z discretization
+            diagnostic plots while (re)building metadata. Default ``False``.
+        :param kwargs: Additional overrides forwarded to the sources.
 
         :type path_list: list
         :type extensions: list or None
         :type config: dict or str or None
+        :type kde_configs: KDEConfigs or dict or None
+        :type rebuild_metadata: bool
+        :type draw_mz_discretization: bool
         """
         if extensions is None:
             from pelmesha.filling import SUPPORTED_FILE_EXTENSIONS
@@ -704,10 +749,12 @@ class DataSet:
         
         Parameters
         ----------
+        sample_name : list | str | None, optional
+            Sample name(s) to process. ``None`` processes all sources.
         free_cpus : int, optional
             Number of CPUs to leave free (default 1).
         draw : bool, optional
-            Whether to draw processing results (default False).
+            Whether to draw processing results (default True).
         draw_mz_range : tuple[float, float] | None, optional
             m/z range for drawing (default None).
         draw_spectrum_idx : int | None, optional
@@ -753,33 +800,41 @@ class DataSet:
                 dtypeconv: np.dtype | str | None = None,
                 **kwargs) -> None:
         """
-        Process all sources in the dataset through the Pipeline.
+        Run peak picking on all sources in the dataset through the Pipeline.
         
         For each source in the dataset, creates a Pipeline instance and
-        runs processing. See Pipeline.process for detailed parameter docs.
+        runs peak picking. See Pipeline.peakpick for detailed parameter docs.
         
         Parameters
         ----------
+        sample_name : list | str | None, optional
+            Sample name(s) to process. ``None`` processes all sources.
+        allowed_indices : np.ndarray | None, optional
+            Restrict peak picking to these ROI index segments (default None).
+        allowed_coords : np.ndarray | None, optional
+            Restrict peak picking to these coordinates (default None).
         free_cpus : int, optional
             Number of CPUs to leave free (default 1).
         draw : bool, optional
-            Whether to draw processing results (default False).
+            Whether to draw processing results (default True).
         draw_mz_range : tuple[float, float] | None, optional
             m/z range for drawing (default None).
         draw_spectrum_idx : int | None, optional
             Spectrum index for drawing (default None).
+        draw_max_sources : int | None, optional
+            Maximum number of sources to draw (default 10).
         Ram_GB_limit : float, optional
             RAM limit in GB (default 2).
         h5chunk_size_MB : int, optional
-            HDF5 chunk size in MB (default 10).
+            HDF5 chunk size in MB (default 1).
         dtypeconv : np.dtype | str | None, optional
             Data type conversion (default None).
         **kwargs
-            Additional arguments forwarded to Pipeline.process.
+            Additional arguments forwarded to Pipeline.peakpick.
         
         See Also
         --------
-        Pipeline.process : The underlying processing method.
+        Pipeline.peakpick : The underlying peak-picking method.
         """
         self._ensure_not_empty()
         Pipeline(self).peakpick(sample_name = sample_name,
@@ -808,25 +863,22 @@ class DataSet:
         Parameters
         ----------
         sample_name : list | str | None, optional
-            Sample name (default None).
+            Sample name(s) to process. ``None`` processes all sources.
         free_cpus : int, optional
             Number of CPUs to leave free (default 1).
+        max_processing_batches_order : int, optional
+            Maximum number of batches buffered for processing (default 3).
+        max_secondary_pbars : int, optional
+            Maximum number of secondary progress bars (default 3).
         draw : bool, optional
-            Whether to draw processing results (default False).
-        draw_mz_range : tuple[float, float] | None, optional
-            m/z range for drawing (default None).
-        draw_spectrum_idx : int | None, optional
-            Spectrum index for drawing (default None).
-        Ram_GB_limit : float, optional
-            RAM limit in GB (default 2).
-        h5chunk_size_MB : int, optional
-            HDF5 chunk size in MB (default 10).
-        dtypeconv : np.dtype | str | None, optional
-            Data type conversion (default None).
+            Whether to draw the peak-density results (default True).
+        draw_borders : float, optional
+            Border width (in m/z) used when drawing a randomly chosen peak
+            (default 1.5).
         
         See Also
         --------
-        Pipeline.process : The underlying processing method.
+        Pipeline.estimate_peak_density_kde : The underlying method.
         """
         self._ensure_not_empty()
         if sample_name is None:
@@ -866,8 +918,12 @@ class DataSet:
         
         Parameters
         ----------
-        rois : dict
-            Dictionary of ROIs to process. Example: {sample_name: [roi_name, ...]}.
+        samples : list[str] | None, optional
+            Sample name(s) to include. ``None`` includes all samples.
+        rois : str | list[str] | None, optional
+            ROI name(s) to include. ``None`` includes all ROIs.
+        sample_rois_map : dict[str, list[str]] | None, optional
+            Explicit mapping of sample name to the list of ROI names to use.
         countf : int, optional
             Number of features to keep (default 10).
         countf_rel : float, optional
@@ -900,13 +956,21 @@ class DataSet:
         save_binning_rule : bool, optional
             Whether to save the binning-rule table (``peak_mz``,
             ``bin_left_edge``, ``bin_right_edge``, ``pdf_y``) next to the
-            feature matrix file (default True). Only applies when
+            feature matrix file (default False). Only applies when
             ``save_path`` is given.
         binning_rule_save_path : str | None, optional
             Explicit path for the binning-rule table. When ``None``, it is
             derived from ``save_path`` as
             ``<dataset_stem>_binning_rule.parquet`` in the same directory
             (default None).
+        show_stats : bool, optional
+            Whether to print feature-matrix statistics (default True).
+        local_roi_idx : bool, optional
+            If ``True``, spectrum indices are stored per ROI (local); if
+            ``False`` (default), they are global spectrum indices.
+        merge_with_coords : bool, optional
+            Whether to merge pixel coordinates into the feature matrix
+            (default False).
         
         Returns
         -------
@@ -1513,6 +1577,13 @@ class DataSet:
                 s._datasource.close()
     
 class Drawer():
+    """Rendering helpers for raw, processed, peak-density and KDE-correction plots.
+
+    A :class:`Drawer` wraps a single data source (raw or prepared) and exposes
+    methods that draw its spectra, detected peaks, peak-density maps and
+    m/z-correction diagnostics, either on a new figure or on supplied axes.
+    """
+
     def __init__(self, datasource: "str | DataSource | PreparedDataSource"):
         """
         Initialize a Drawer for a single data source.
@@ -1556,6 +1627,21 @@ class Drawer():
                   mz_range: tuple[float, float] | None = None,
                   spectrum_idx: int | None = None,
                   axes: plt.Axes | None = None):
+        """Plot the raw (unprocessed) mass spectrum of a single spectrum.
+
+        Parameters
+        ----------
+        roi : str, optional
+            ROI name used for the plot title; inferred from *spectrum_idx* when
+            omitted.
+        mz_range : tuple of float, optional
+            ``(min_mz, max_mz)`` window to display. ``None`` shows the full
+            spectrum.
+        spectrum_idx : int, optional
+            Index of the spectrum to draw.
+        axes : plt.Axes, optional
+            Axes to draw on. When ``None``, a new wide figure is created.
+        """
         datasource = self.datasource
         if axes is None:    
             plt.figure().set_figwidth(25)
@@ -1708,6 +1794,9 @@ class Drawer():
             Axes to draw on. Default ``None``.
         configs_path : str | None, optional
             Path to configs to use instead of the stored ones. Default ``None``.
+        draw_raw : bool, optional
+            Whether to overlay the raw (unprocessed) spectrum in addition to
+            the processed one. Default ``True``.
         """
         if roi is None:
             roi = list(self.datasource.roi_metadata.index)
@@ -1935,7 +2024,38 @@ class Drawer():
                             draw_mz_borders = None,
                             flipped_kde_density: bool = False,
                             axes: plt.Axes | None = None) -> plt.Axes:
-        
+        """Draw a KDE density and the corresponding m/z-correction diagnostics.
+
+        Renders the KDE density over the m/z axis and overlays the feature
+        matrix points/peak bins so that the applied m/z correction can be
+        inspected visually.
+
+        Parameters
+        ----------
+        feature_matrix : pd.DataFrame
+            Feature matrix containing the peak m/z values to display.
+        kde_mz : np.ndarray
+            m/z grid on which *kde_density* was evaluated.
+        kde_density : np.ndarray
+            KDE density values aligned with *kde_mz*.
+        countf_rel : float, optional
+            Relative count filter used for the plot annotation.
+        countf : int, optional
+            Absolute count filter used for the plot annotation.
+        filter_mz_mask : np.ndarray of bool, optional
+            Mask selecting which m/z values to include.
+        draw_mz_borders : tuple of float, optional
+            ``(min_mz, max_mz)`` window to draw. Defaults to the full KDE range.
+        flipped_kde_density : bool, optional
+            Whether to flip the KDE density vertically.
+        axes : plt.Axes, optional
+            Axes to draw on. When ``None``, a new figure is created.
+
+        Returns
+        -------
+        plt.Axes
+            The axes containing the plot.
+        """
         formatter = AbsoluteFormatter(useMathText=True)
         formatter.set_scientific(True)
         formatter.set_powerlimits((-3, 3))
@@ -2108,7 +2228,6 @@ class Drawer():
                                   filter_mz_mask: np.ndarray[bool] | None = None,
                                   draw_mz_borders: tuple[float, float] | None = None,
                                   y_axis: str | None = None,
-                                  n_px: int = 15000,
                                   ppm_vmin: float | None = None,
                                   ppm_vmax: float | None = None,
                                   cmap: str | None = None,
@@ -2318,6 +2437,7 @@ class Drawer():
         tick_rows = np.arange(0, n_y, step)
         axes.set_yticks(tick_rows + 0.5)
         def _ylab(v):
+            """Format a y-axis label value for display."""
             if isinstance(v, (str, np.str_)):
                 return v
             if isinstance(v, tuple):
@@ -2443,31 +2563,30 @@ class Pipeline:
     """
     Unified orchestrator for running MSI data processing.
 
-    Wraps a :class:`PreparedDataSource` and runs the processing, peak
-    picking, and KDE density estimation steps using the pipeline functions
-    stored in the per-ROI configs. Also builds feature matrices across a
-    whole :class:`DataSet`.
+    Wraps a :class:`DataSet` and runs the processing, peak picking, and KDE
+    density-estimation steps using the pipeline functions stored in each
+    source's per-ROI configs. Also builds feature matrices across the whole
+    :class:`DataSet`.
     """
     def __init__(self,
                  dataset: DataSet):
         """
-        Initialize a Pipeline for a prepared data source.
+        Initialize a Pipeline for a dataset.
 
-        Pipeline is a thin orchestrator that accepts a
-        :class:`PreparedDataSource` and runs the processing, peak-picking,
-        and KDE density-estimation steps using the per-ROI pipeline functions
-        stored in the configuration object.
+        Pipeline is a thin orchestrator that accepts a :class:`DataSet` and
+        runs the processing, peak-picking, and KDE density-estimation steps
+        using the per-ROI pipeline functions stored in each source's
+        configuration.
 
         Parameters
         ----------
-        prepdata : PreparedDataSource
-            The prepared data source with its datasource and pipeline
-            functions.
+        dataset : DataSet
+            The dataset whose sources are processed.
 
         Raises
         ------
         ValueError
-            If *prepdata* is not a :class:`PreparedDataSource`.
+            If *dataset* is not a :class:`DataSet`.
         """
         if isinstance(dataset, DataSet):
             self.ds = dataset
@@ -2501,8 +2620,18 @@ class Pipeline:
 
         Parameters
         ----------
+        sample_name : str | list[str] | None, optional
+            Sample name(s) to process. ``None`` processes all sources.
+        allowed_indices : np.ndarray | None, optional
+            Restrict processing to these ROI index segments (default None).
+        allowed_coords : list[dict] | dict | None, optional
+            Restrict processing to these coordinates (default None).
         free_cpus : int, optional
             Number of CPUs to leave free (default 1).
+        max_processing_batches_order : int, optional
+            Maximum number of batches buffered for processing (default 3).
+        max_secondary_pbars : int, optional
+            Maximum number of secondary progress bars (default 2).
         draw : bool, optional
             Whether to draw the processed spectra (default False).
         draw_mz_range : tuple[float, float] | None, optional
@@ -2512,7 +2641,7 @@ class Pipeline:
         Ram_GB_limit : float, optional
             RAM limit in GB for batch processing (default 2).
         h5chunk_size_MB : int, optional
-            HDF5 chunk size in MB (default 10).
+            HDF5 chunk size in MB (default 1).
         dtypeconv : np.dtype | str | None, optional
             Data type conversion (default None).
         """
@@ -2645,13 +2774,25 @@ class Pipeline:
 
         Parameters
         ----------
+        sample_name : str | list[str] | None, optional
+            Sample name(s) to process. ``None`` processes all sources.
+        allowed_indices : np.ndarray | None, optional
+            Restrict peak picking to these ROI index segments (default None).
+        allowed_coords : np.ndarray | None, optional
+            Restrict peak picking to these coordinates (default None).
         free_cpus : int, optional
             Number of CPUs to leave free (default 1).
+        max_processing_batches_order : int, optional
+            Maximum number of batches buffered for processing (default 3).
+        max_secondary_pbars : int, optional
+            Maximum number of secondary progress bars (default 2).
         draw : bool, optional
             Whether to draw the processed spectra after peak picking
             (default False).
         draw_mz_range : tuple[float, float] | None, optional
             m/z range for drawing (default None).
+        draw_max_sources : int | None, optional
+            Maximum number of sources to draw (default 10).
         draw_spectrum_idx : int | None, optional
             Spectrum index for drawing (default None).
         Ram_GB_limit : float, optional
@@ -2770,7 +2911,35 @@ class Pipeline:
                             allowed_coords: list = None,
                             Ram_GB_limit: float = 2,
                             dtypeconv: np.dtype | str | None = None):
-        
+        """Producer that submits per-ROI processing jobs to the manager.
+
+        Iterates over the selected samples/ROIs, registers a job for each
+        source and enqueues batch partials that the manager executes (in
+        parallel when ``cpu_num > 1``).
+
+        Parameters
+        ----------
+        mp_man : MultiProcessorManager
+            Manager that executes and tracks the batches.
+        ds : DataSet
+            Dataset containing the sources to process.
+        sample_name : list of str
+            Names of the samples to process.
+        process_wrapper : Callable
+            Function executed for each batch.
+        process_wrapperType : ProcessType
+            Selects the processing stage (e.g. ``"process"``, ``"peakpick"``).
+        cpu_num : int, optional
+            Number of CPUs available. Default ``1``.
+        allowed_indices : list, optional
+            Restrict processing to these ROI indices.
+        allowed_coords : list, optional
+            Restrict processing to these ROI coordinates.
+        Ram_GB_limit : float, optional
+            Soft RAM budget (GB) used to size batches. Default ``2``.
+        dtypeconv : np.dtype or str, optional
+            Target dtype for intensities; inferred per source when ``None``.
+        """
         for sample, prepdata in ds.sources.items():
 
             datasource = prepdata._datasource
@@ -2856,13 +3025,21 @@ class Pipeline:
 
         Parameters
         ----------
+        sample_name : str | list[str] | None, optional
+            Sample name(s) to process. ``None`` processes all sources.
         free_cpus : int, optional
             Number of CPUs to leave free (default 1).
+        max_processing_batches_order : int, optional
+            Maximum number of batches buffered for processing (default 3).
+        max_secondary_pbars : int, optional
+            Maximum number of secondary progress bars (default 3).
         draw : bool, optional
             Whether to draw the resulting peak densities (default True).
         draw_borders : float, optional
             m/z window (in m/z units) around the random peak used for
             drawing (default 1.5).
+        draw_max_sources : int | None, optional
+            Maximum number of sources to draw (default 10).
 
         Raises
         ------
@@ -2966,10 +3143,23 @@ class Pipeline:
                     Drawer(prepdata).draw_peak_density(roi, draw_borders)        
     
     @staticmethod
-    def _peaklists_batcher(mp_man: MultiProcessorManager, 
+    def _peaklists_batcher(mp_man: MultiProcessorManager,
                             ds: DataSet,
-                            sample_name: list[str]): 
-        
+                            sample_name: list[str]):
+        """Producer that submits KDE peak-density jobs to the manager.
+
+        For every ROI of the selected samples it prepares the KDE segments and
+        enqueues partials that compute the peak probability distribution.
+
+        Parameters
+        ----------
+        mp_man : MultiProcessorManager
+            Manager that executes and tracks the batches.
+        ds : DataSet
+            Dataset containing the sources to process.
+        sample_name : list of str
+            Names of the samples to process.
+        """
         for sample, prepdata in ds.sources.items():
 
             datasource = prepdata._datasource
@@ -3051,9 +3241,13 @@ class Pipeline:
         ----------
         dataset : DataSet
             The dataset whose sources are aggregated.
-        rois : dict[str, list[str]], optional
-            Mapping of ``{sample_name: [roi_name, ...]}``. Samples missing
-            from the dict use all of their ROIs. Default ``{}``.
+        samples : list[str] | None, optional
+            Sample name(s) to aggregate. ``None`` includes all samples.
+        rois : str | list[str] | None, optional
+            ROI name(s) to aggregate. ``None`` includes all ROIs.
+        sample_rois_map : dict[str, list[str]] | None, optional
+            Explicit mapping of ``{sample_name: [roi_name, ...]}``. When
+            provided it takes precedence over *samples* and *rois*.
         countf : int, optional
             Minimum absolute occurrence count for a peak to be kept
             (default 10).
@@ -3259,6 +3453,12 @@ class Pipeline:
                 feature_matrix_sorted = feature_matrix.sort_index()
 
                 def _spectrum_candidates(roi_name):
+                    """Return candidate spectrum indices for *roi_name*.
+
+                    When drawing a specific peak, only spectra containing that
+                    m/z are returned; otherwise every spectrum of the ROI is a
+                    candidate.
+                    """
                     roi_matrix = feature_matrix_sorted.loc[(rand_ds_name, roi_name)]
                     if borders_kind == 'peak':
                         mask = roi_matrix['mz'] == peak_mz
@@ -3443,20 +3643,29 @@ class Pipeline:
 
         Parameters
         ----------
+        datasource : DataSource
+            The data source whose ROI segments are filtered.
+        roi : str
+            ROI name to filter.
         allowed_indices : np.ndarray | None, optional
             The indices of the allowed ROI segments.
         allowed_coords : list[dict] | dict | None, optional
             The coordinates of the allowed ROI segments.
+        log : Callable[[str], None] | None, optional
+            Logger used for progress/notice messages. When ``None``, messages
+            are printed.
 
         Returns
         -------
-        np.ndarray
-            The filtered ROI index segments.
+        np.ndarray or list or None
+            The filtered ROI index segments, an empty list when nothing is
+            allowed, or ``None`` when no filtering was requested.
         """
         # datasource = self._datasource
         roi_metadata = datasource.roi_metadata
 
         def _emit(message: str) -> None:
+            """Emit *message* through the caller's logger, or ``print`` if absent."""
             # Prefer the caller's logger so active progress bars are not broken;
             # fall back to a plain print when no logger was supplied.
             if log is not None:
@@ -3663,15 +3872,38 @@ class Pipeline:
                         process_wrapper: Callable,
                         process_wrapperType: ProcessType,
                         **kwargs):
+        """Prepare the per-ROI configuration and execute a processing batch.
+
+        Runs the preprocessing function for *roi* (if any), resolves the m/z
+        scale, then delegates to *process_wrapper* with the appropriate
+        configuration for the requested processing stage.
+
+        Parameters
+        ----------
+        prepdata : PreparedDataSource
+            Prepared source holding the per-ROI configuration.
+        roi : str
+            ROI name to process.
+        process_wrapper : Callable
+            Function executed for the prepared batch.
+        process_wrapperType : ProcessType
+            Selects the processing stage (e.g. ``"process"``, ``"peakpick"``).
+        **kwargs
+            Extra arguments forwarded to *process_wrapper*.
+
+        Returns
+        -------
+        Any
+            The result produced by *process_wrapper*.
+        """
         datasource = prepdata._datasource
-        rmeta = datasource.roi_metadata.loc[roi]
         roi_configs = prepdata.roi_configs[roi]
         preprocess_function = roi_configs._preprocess_function
         mz = None
         headers_list = None
         internal_configs = {}
         if preprocess_function:
-            mz, headers_list, internal_configs = preprocess_function(datasource, roi, rmeta, roi_configs)
+            mz, headers_list, internal_configs = preprocess_function(datasource, roi, roi_configs)
             if mz is None and datasource.loader.dcont:
                 mz = datasource.loader.mz_scale_cont
         else:

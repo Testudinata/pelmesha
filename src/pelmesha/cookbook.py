@@ -442,6 +442,11 @@ yaml.add_multi_representer(np.floating, lambda d, o: d.represent_float(float(o))
 yaml.add_multi_representer(np.integer,  lambda d, o: d.represent_int(int(o)))
 yaml.add_multi_representer(np.bool_,    lambda d, o: d.represent_bool(bool(o)))
 def _numpy_array(dumper, obj):
+    """YAML representer that serialises a NumPy array as a plain list.
+
+    ``.tolist()`` yields plain Python lists of native scalars for numeric
+    dtypes, which keeps the resulting YAML portable.
+    """
     # .tolist() yields plain Python lists of native scalars for numeric dtypes
     return dumper.represent_list(obj.tolist())
 yaml.add_multi_representer(np.ndarray,  _numpy_array)   # any np.array(...)
@@ -452,8 +457,18 @@ yaml.add_constructor("!obj", _yaml_to_callable, Loader=yaml.Loader)
 
 
 class Configs():
-    """
-    Base configuration class for managing pipeline parameters.
+    """Base container for pipeline parameters.
+
+    Holds two top-level groups in :attr:`configs`:
+
+    * ``"functions"`` — plain function name → parameter dict.
+    * ``"methods"`` — class name → method name → ``{"params": ...,
+      "cls_init_params": ...}``.
+
+    A method entry set to ``None`` marks the whole class as **disabled**:
+    the pipeline skips that processing step (e.g. baseline correction turned
+    off). Disabled classes can be re-enabled with :meth:`set_method` or a
+    method-swap update (``cfg.update({ClassName: "method_name"})``).
     """
 
     # Best-effort online doc prefixes for common third-party modules used in
@@ -469,6 +484,17 @@ class Configs():
     def __init__(self,
                  configs_source: str | dict | None = None,
                  **kwargs):
+        """Initialise the configuration container.
+
+        Parameters
+        ----------
+        configs_source : str or dict, optional
+            A YAML file path (loaded via :meth:`load_config`) or a config
+            dictionary (applied via :meth:`replace_config`).
+        **kwargs
+            Parameter overrides applied on top of *configs_source* via
+            :meth:`update`.
+        """
         self.configs: dict[str, Any] = {}
         # Maps (cls_name, storage_key) -> set[str] of parameter names that
         # are explicitly provided at the call site and should be excluded
@@ -506,6 +532,9 @@ class Configs():
 
         * ``{"methods": {...}, "functions": {...}}`` - full config dump
         * ``{"methods": {...}}`` or ``{"functions": {...}}`` - partial
+
+        A value of ``None`` for a class entry in ``methods`` is valid and
+        marks that class as disabled (its processing step is skipped).
 
         Raises ``ValueError`` with a clear message if the structure is
         unrecognised.
@@ -678,6 +707,17 @@ class Configs():
                 self.set_method(cls_name, method_name)
 
     def __setitem__(self, key: str | tuple[str, ...], value: Any):
+        """Set a configuration value by key or nested path.
+
+        Parameters
+        ----------
+        key : str or tuple of str
+            A dotted string / tuple navigates the config hierarchy; a bare
+            class name supports method-swap (``str``) or disable (``None``)
+            semantics; any other name is treated as a flat parameter.
+        value : Any
+            Value to assign.
+        """
         if isinstance(key, tuple):
             self._set_by_path(list(key), value)
         elif isinstance(key, str) and "." in key:
@@ -692,6 +732,20 @@ class Configs():
             for k, v in rest.items():
                 self._update_flat({k: v})
     def get(self, key: str | tuple[str, ...], default: Any = None) -> dict[str, Any]:
+        """Return the parameters for *key*, or *default* when not found.
+
+        Parameters
+        ----------
+        key : str or tuple of str
+            Identifier accepted by :meth:`__getitem__`.
+        default : Any, optional
+            Value returned when *key* cannot be resolved.
+
+        Returns
+        -------
+        dict or Any
+            The parameter dictionary, or *default* on a lookup failure.
+        """
         try:
             return self.__getitem__(key)
         except KeyError:
@@ -726,7 +780,8 @@ class Configs():
         Raises
         ------
         KeyError
-            If the name cannot be resolved to any known group.
+            If the name cannot be resolved to any known group, or if it
+            resolves to a class that is disabled (``None``).
         """
         methods: dict = self.configs.get("methods", {})
         functions: dict = self.configs.get("functions", {})
@@ -1024,6 +1079,18 @@ class Configs():
 
     @docstring_style.setter
     def docstring_style(self, value: str) -> None:
+        """Validate and set the docstring parsing style.
+
+        Parameters
+        ----------
+        value : str
+            One of ``"auto"``, ``"numpy"``, ``"google"`` or ``"rst"``.
+
+        Raises
+        ------
+        ValueError
+            If *value* is not a recognised docstring style.
+        """
         if value not in _DOCSTYLES:
             raise ValueError(
                 f"Unknown docstring style '{value}'. "
@@ -1262,6 +1329,14 @@ class Configs():
 
               cfg.update({"smooth_window": 0.15})
 
+        * **Method swap / class disable** - a key naming a class entry of
+          ``configs['methods']`` with a ``str`` value replaces the class's
+          method; a ``None`` value disables the class so its processing
+          step is skipped::
+
+              cfg.update({"Baseline": "snip"})
+              cfg.update({"Baseline": None})
+
         **kwargs
             Additional parameter overrides applied on top of
             *params_source*.
@@ -1377,6 +1452,8 @@ class Configs():
 
         Keys are class or function names; values are nested dicts that
         navigate the config hierarchy.  Only existing keys are changed.
+        Parameters of a disabled class (``None``) cannot be updated and are
+        skipped with a warning.
         """
         methods = self.configs.get("methods", {})
         functions = self.configs.get("functions", {})
@@ -2139,6 +2216,26 @@ class PipelineConfigurator(Configs):
                 process_pipeline: Callable = process_spectra_base,
                 peakpick_function: Callable = peakpicking_base,
                 **kwargs):
+        """Build a pipeline configuration from the pipeline step functions.
+
+        The three step functions are inspected (via AST) to discover the
+        functions, classes and default parameters they use, which are then
+        stored in :attr:`configs`.
+
+        Parameters
+        ----------
+        configs_source : str or dict, optional
+            A YAML file path or config dictionary used to override the
+            extracted defaults.
+        preprocess_function : Callable, optional
+            Function implementing the preprocessing step.
+        process_pipeline : Callable, optional
+            Function implementing the spectra-processing step.
+        peakpick_function : Callable, optional
+            Function implementing the peak-picking step.
+        **kwargs
+            Additional parameter overrides applied via :meth:`update`.
+        """
         # Store pipeline function references
         self._preprocess_function: Callable = preprocess_function
         self._process_function: Callable = process_pipeline
@@ -2282,7 +2379,23 @@ class PipelineConfigurator(Configs):
                    method_name: str,
                    delete_old: bool = True,
                    **params) -> None:
-        """Set/replace a method and keep ``_step_func_names`` in sync."""
+        """Set/replace a method and keep ``_step_func_names`` in sync.
+
+        Delegates to :meth:`Configs.set_method` and additionally updates the
+        per-step function registry so pipeline steps know about the swap.
+
+        Parameters
+        ----------
+        cls : type or str
+            The class (or its name as a string) that owns the method.
+        method_name : str
+            The method name to configure.
+        delete_old : bool, optional
+            If ``True`` (default), removes all existing methods of this class
+            before adding the new one.
+        **params
+            Parameter overrides forwarded to :meth:`Configs.set_method`.
+        """
         # --- Resolve class name (same logic as parent) ---
         if isinstance(cls, str):
             try:
@@ -3274,6 +3387,23 @@ class KDEConfigs(BaseModel):
     @field_validator("KD_bandwidth")
     @classmethod
     def _validate_bandwidth(cls, v):
+        """Validate that ``KD_bandwidth`` is a known method name or a value.
+
+        Parameters
+        ----------
+        v : str or float
+            Bandwidth selection method name or numeric value.
+
+        Returns
+        -------
+        str or float
+            The validated value.
+
+        Raises
+        ------
+        ValueError
+            If *v* is a string that is not a recognised selection method.
+        """
         valid_strings = {"fwhm", "mz_discret", "isj", "silverman", "scott"}
         if isinstance(v, str) and v.lower() not in valid_strings:
             raise ValueError(
@@ -3285,6 +3415,23 @@ class KDEConfigs(BaseModel):
     @field_validator('KDE_algo')
     @classmethod
     def _validate_KDE_algo(cls, v):
+        """Validate that ``KDE_algo`` is one of the supported algorithms.
+
+        Parameters
+        ----------
+        v : str
+            Algorithm name, case-insensitive (``"FFT"`` or ``"Tree"``).
+
+        Returns
+        -------
+        str
+            The validated value.
+
+        Raises
+        ------
+        ValueError
+            If *v* is not a recognised KDE algorithm.
+        """
         valid_strings = {"fft", "tree"}
         if isinstance(v, str) and v.lower() not in valid_strings:
             raise ValueError(
@@ -3431,6 +3578,26 @@ class PreparedDataSource():
                  rebuild_metadata: bool = False,
                  draw_mz_discretization: bool = False,
                  **kwargs):
+        """Initialise the per-ROI configuration manager.
+
+        Parameters
+        ----------
+        datasource : DataSource or str, optional
+            Data source instance or path used to discover ROIs and link the
+            manager via :meth:`set_link`.
+        configs_source : str or PipelineConfigurator, optional
+            Base pipeline configuration (instance, YAML path or datasource
+            path) applied to every new ROI.
+        kde_configs : str or KDEConfigs, optional
+            Base KDE configuration (instance or YAML path) applied to every new
+            ROI.
+        rebuild_metadata : bool, optional
+            Whether to rebuild the datasource metadata when linking.
+        draw_mz_discretization : bool, optional
+            Whether to draw the m/z discretisation while rebuilding metadata.
+        **kwargs
+            Parameter overrides forwarded to the created configurators.
+        """
         #: Path to the source file that was used to load configs.
         self._configs_source_path: str | None = None
         #: Linked DataSource (optional).
@@ -3573,7 +3740,19 @@ class PreparedDataSource():
     def _load_kde_configs(self,
                           source: str | KDEConfigs | dict[str, KDEConfigs] | None = None,
                           **kwargs) -> None:
-        
+        """Load per-ROI KDE configurations from *source*.
+
+        Accepts a :class:`KDEConfigs` instance, a YAML file path (flat or
+        per-ROI), or a mapping of ROI name to configuration. Overrides in
+        *kwargs* are applied to each created config.
+
+        Parameters
+        ----------
+        source : str, KDEConfigs, dict or None
+            Source of the KDE configuration; ``None`` leaves configs unchanged.
+        **kwargs
+            Parameter overrides applied to each created config.
+        """
         if source is None:
             return
         if isinstance(source, KDEConfigs):
@@ -3671,6 +3850,13 @@ class PreparedDataSource():
         ----------
         datasource : DataSource or str
             :class:`DataSource` instance or path to a data-source file.
+        rebuild_metadata : bool, optional
+            If ``True``, rebuild the datasource metadata (for an existing
+            :class:`DataSource`) or force re-creation when loading from a
+            path. Default ``False``.
+        draw_mz_discretization : bool, optional
+            If ``True``, draw the m/z discretization diagnostic plots while
+            (re)building metadata. Default ``False``.
         """
         if isinstance(datasource, str):
             datasource = DataSource(datasource, rebuild_metadata=rebuild_metadata,
@@ -3706,14 +3892,56 @@ class PreparedDataSource():
                 del self.roi_kde_configs[roi]
 
     def peaklists(self, roi):
+        """Return the peak list for *roi* from the linked datasource.
+
+        Parameters
+        ----------
+        roi : str
+            ROI name.
+
+        Returns
+        -------
+        Any
+            Peak-list data for the requested ROI.
+        """
         return self._datasource.peaklists(roi)
-    def get_mean_spectrum(self, roi: str | None = None, 
-                          idxs: np.ndarray | None = None, 
+    def get_mean_spectrum(self, roi: str | None = None,
+                          idxs: np.ndarray | None = None,
                           mz_range: tuple[float, float] | None = None):
+        """Return the mean spectrum of the linked datasource.
+
+        Parameters
+        ----------
+        roi : str, optional
+            ROI name to restrict the spectrum to.
+        idxs : np.ndarray, optional
+            Subset of spectra indices to average over.
+        mz_range : tuple of float, optional
+            ``(min_mz, max_mz)`` range to restrict the spectrum to.
+
+        Returns
+        -------
+        Any
+            The mean spectrum produced by the linked datasource.
+        """
         return self._datasource.get_mean_spectrum(roi, idxs, mz_range)
-    def get_coords(self, 
-                   idxs: np.ndarray | SliceIndexator | Indexator | int | str | None = None, 
+    def get_coords(self,
+                   idxs: np.ndarray | SliceIndexator | Indexator | int | str | None = None,
                    extract: list[str] | None = None):
+        """Return spectrum coordinates from the linked datasource.
+
+        Parameters
+        ----------
+        idxs : array_like, SliceIndexator, Indexator, int, str or None
+            Selection of spectra/segments whose coordinates are requested.
+        extract : list of str, optional
+            Column names to extract from the coordinate table.
+
+        Returns
+        -------
+        Any
+            Coordinate data produced by the linked datasource.
+        """
         return self._datasource.get_coords(idxs, extract)
     # ------------------------------------------------------------------ #
     #  Properties                                                          #
@@ -3762,6 +3990,7 @@ class PreparedDataSource():
         return list(self.roi_configs.keys())
     @property
     def configs_path(self):
+        """Path to the configuration directory of the linked datasource."""
         return self._datasource.configs_path
 
     # ------------------------------------------------------------------ #
@@ -4038,6 +4267,17 @@ class PreparedDataSource():
         return path
     
     def dump_kde_configs(self, path: str | None = None):
+        """Write the per-ROI KDE configurations to a YAML file.
+
+        ROI names are always quoted so numeric-looking names (e.g. ``"00"``)
+        survive a round-trip through YAML.
+
+        Parameters
+        ----------
+        path : str, optional
+            Destination file path. Defaults to ``<sample>_kde_recipe.yaml``
+            in the default save directory.
+        """
         if path is None:
             path = self._default_save_path('kde_recipe.yaml')
         # Ensure the target directory exists
@@ -4137,6 +4377,7 @@ class PreparedDataSource():
     # ------------------------------------------------------------------ #
 
     def __repr__(self) -> str:
+        """Return a concise, human-readable summary of the manager."""
         lines = ["PreparedDataSource("]
         if self._datasource is not None:
             lines.append(f"  datasource: {self._datasource.sample_name}")

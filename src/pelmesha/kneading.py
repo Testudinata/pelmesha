@@ -13,10 +13,9 @@ from tqdm.auto import tqdm
 from functools import partial
 import pandas as pd
 import matplotlib.pyplot as plt
-from typing import TYPE_CHECKING, Callable
-from pelmesha.dough import MultiProcessorManager
+from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from pelmesha import PipelineConfigurator, DataSource, DataSet
+    from pelmesha import PipelineConfigurator, DataSource
     from pelmesha.cookbook import Configs
 
 FWHM_TO_SIGMA_FACTOR = 1 / np.sqrt(8 * np.log(2))  # Conversion factor from FWHM to sigma.
@@ -30,7 +29,6 @@ _HEADERS = ["spectra_ind", "mz", "Intensity", "Area", "SNR",
 def preprocess_configuration_base(
     datasource: "DataSource",
     roi,
-    rmeta,
     configs: "Configs | PipelineConfigurator"):
     """Preprocess the configuration for a given ROI.
 
@@ -40,8 +38,6 @@ def preprocess_configuration_base(
         The data source.
     roi : int
         The ROI index.
-    rmeta : dict
-        The ROI metadata.
     configs : Configs or PipelineConfigurator
         Configuration object holding the per-step parameters.
 
@@ -101,6 +97,21 @@ def preprocess_configuration_base(
     return resampled_mz, headers_list, internal_configs
 
 def _build_headers(return_areas, snr_threshold):
+    """Build the peak-list column headers based on the enabled outputs.
+
+    Parameters
+    ----------
+    return_areas : bool
+        Whether peak areas are computed (adds the ``"Area"`` column).
+    snr_threshold : float or None
+        SNR threshold; when not ``None`` the ``"SNR"``, ``"Noise"`` and
+        ``"Mean noise"`` columns are included.
+
+    Returns
+    -------
+    list of str
+        The ordered list of column headers to emit.
+    """
     available = {"spectra_ind", "mz", "Intensity", "PextL", "PextR", "FWHM"}
     if return_areas:
         available.add("Area")
@@ -423,6 +434,23 @@ def smoothing(y: np.ndarray,
         return y
 
 def _movaver(y, window, cycles):
+    """Smooth a signal with a moving-average filter.
+
+    Parameters
+    ----------
+    y : np.ndarray
+        Input signal.
+    window : int
+        Window size in points; values below ``3`` or larger than the signal
+        return a copy unchanged.
+    cycles : int
+        Number of times the filter is applied.
+
+    Returns
+    -------
+    np.ndarray
+        The smoothed signal.
+    """
     if window < 3 or len(y) < window:
         return y.copy()
     
@@ -437,6 +465,25 @@ def _movaver(y, window, cycles):
     return y
 
 def _gaussian_filter(y, window, cycles, sigma=1.0):
+    """Smooth a signal with a Gaussian filter.
+
+    Parameters
+    ----------
+    y : np.ndarray
+        Input signal.
+    window : int
+        Window size in points; values below ``3`` or larger than the signal
+        return a copy unchanged.
+    cycles : int
+        Number of times the filter is applied.
+    sigma : float, optional
+        Standard deviation of the Gaussian kernel. Default ``1.0``.
+
+    Returns
+    -------
+    np.ndarray
+        The smoothed signal.
+    """
     from scipy.ndimage import gaussian_filter1d
     
     if window < 3 or len(y) < window:
@@ -448,6 +495,25 @@ def _gaussian_filter(y, window, cycles, sigma=1.0):
     return y
 
 def _savgol(y, window, cycles, order=3):
+    """Smooth a signal with a Savitzky-Golay filter.
+
+    Parameters
+    ----------
+    y : np.ndarray
+        Input signal.
+    window : int
+        Window length in points; must exceed *order* and fit the signal,
+        otherwise a copy is returned unchanged.
+    cycles : int
+        Number of times the filter is applied.
+    order : int, optional
+        Polynomial order of the filter. Default ``3``.
+
+    Returns
+    -------
+    np.ndarray
+        The smoothed signal.
+    """
     if window <= order or len(y) < window:
         return y.copy()
     
@@ -506,10 +572,13 @@ def peakpicker(mz: np.ndarray,
         The intensity values.
     spectra_ind : int
         Index of the current spectrum, written into the output peak list.
-    fwhm_filter : float or tuple or None, optional
-        Peak-width filter based on the full width at half maximum (FWHM).
-        A scalar keeps peaks wider than it; a ``(min, max)`` tuple keeps
-        peaks within that range. Default is ``None``.
+    fwhm_min : float or None, optional
+        Lower bound of the peak-width filter based on the full width at
+        half maximum (FWHM). Peaks narrower than this value are discarded.
+        Default is ``None`` (no lower bound).
+    fwhm_max : float or None, optional
+        Upper bound of the FWHM peak-width filter. Peaks wider than this
+        value are discarded. Default is ``None`` (no upper bound).
     fwhm_merge_factor : float or None, optional
         Merges peaks closer than ``FWHM * fwhm_merge_factor``. Default is ``None``.
 
@@ -546,8 +615,14 @@ def peakpicker(mz: np.ndarray,
         Width of the m/z window used to estimate the noise. Default is ``9.0``.
     return_areas : bool, optional
         Whether to compute and return the peak area. Default is ``True``.
-    headers : list of str, optional
-        Column headers used to order the returned peak properties.
+    resampled_discontinuous : bool, optional
+        Set to ``True`` when *mz*/*intens* come from a resampled
+        discontinuous spectrum, so points inserted into empty gaps are
+        excluded from the noise estimate. Default is ``False``.
+    headers : list of str or tuple of str, optional
+        Column headers used to order the returned peak properties. Only
+        headers with a computed property are kept, in this order.
+        Defaults to the module-level ``_HEADERS``.
 
     Returns
     -------
@@ -873,6 +948,24 @@ def modify_raw_spectrum(mz,
     return mz, ints
 
 def crop_spectrum(mz, ints, low_mz=None, high_mz=None):
+    """Crop a spectrum to an m/z range.
+
+    Parameters
+    ----------
+    mz : np.ndarray
+        The m/z scale.
+    ints : np.ndarray
+        The intensity values aligned with *mz*.
+    low_mz : float, optional
+        Lower m/z bound (inclusive). ``None`` keeps the start of the spectrum.
+    high_mz : float, optional
+        Upper m/z bound (inclusive). ``None`` keeps the end of the spectrum.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        The cropped ``(mz, ints)`` pair.
+    """
     left = 0
     right = mz.size
     if low_mz is not None:
@@ -919,8 +1012,22 @@ def add_zero_points_to_peaks(mz: np.ndarray,
 def reduce_signal_to_zero(mz: np.ndarray,
                           ints: np.ndarray,
                           mz_segments_to_zero: list[tuple[float, float]]) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Reduce signal to zero
+    """Set the intensity to zero inside the requested m/z segments.
+
+    Parameters
+    ----------
+    mz : np.ndarray
+        The m/z scale.
+    ints : np.ndarray
+        The intensity values aligned with *mz*. A copy is made if the array
+        is read-only.
+    mz_segments_to_zero : list of tuple of float
+        ``(start, end)`` m/z segments whose intensities are zeroed.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        The ``(mz, ints)`` pair with the requested segments zeroed.
     """
     if not ints.flags.writeable:
         ints = ints.copy()
@@ -1080,6 +1187,9 @@ def _compute_KDE(peaklist: pd.DataFrame,
     account_mzscale : bool, optional
         Whether to account for the m/z discretisation when computing the
         bandwidth. Default ``True``.
+    progress_bar : bool, optional
+        Whether to show a tqdm progress bar while estimating the density of
+        the segments. Default ``True``.
 
     Returns
     -------
@@ -1116,6 +1226,23 @@ def _compute_KDE(peaklist: pd.DataFrame,
     return _merge_kde_segments(X_buf, Y_buf)
 
 def _get_kde_func(KDE_algo: str):
+    """Return the KDEpy class for the requested algorithm.
+
+    Parameters
+    ----------
+    KDE_algo : str
+        Algorithm name, case-insensitive (``"fft"`` or ``"tree"``).
+
+    Returns
+    -------
+    type
+        ``FFTKDE`` for ``"fft"`` or ``TreeKDE`` for ``"tree"``.
+
+    Raises
+    ------
+    ValueError
+        If *KDE_algo* is not a supported algorithm.
+    """
     algo = KDE_algo.lower()
     if algo == "fft":
         return FFTKDE
