@@ -13,7 +13,24 @@ LOGGER = logging.getLogger(__name__)
 
 
 class Aligner:
-    """Main alignment class"""
+    """Signal calibration and alignment by reference peaks.
+
+    A simplified Python port of MATLAB's ``msalign``. Given a shared ``x``
+    axis, one or more signal arrays and a list of reference peaks, the class
+    estimates a per-signal shift (and, when ``only_shift=False``, a scale)
+    that best aligns the signals to synthetic Gaussian peaks at the reference
+    positions. Call :meth:`run` to compute the parameters, then :meth:`apply`
+    to obtain the aligned data.
+
+    Attributes
+    ----------
+    shift_opt : np.ndarray
+        Per-signal optimal shift values, shape ``(n_signals, 1)``.
+    scale_opt : np.ndarray
+        Per-signal optimal scale values, shape ``(n_signals, 1)``.
+    array_aligned : np.ndarray
+        Aligned signals, filled by :meth:`apply`.
+    """
 
     _method, _gaussian_ratio, _gaussian_resolution, _gaussian_width, _n_iterations = None, None, None, None, None
     _corr_sig_l, _corr_sig_x, _corr_sig_y, _reduce_range_factor, _scale_range = None, None, None, None, None
@@ -152,6 +169,18 @@ class Aligner:
 
     @method.setter
     def method(self, value: str):
+        """Validate and set the interpolation method.
+
+        Parameters
+        ----------
+        value : str
+            One of :data:`METHODS` (e.g. ``"pchip"``, ``"linear"``).
+
+        Raises
+        ------
+        ValueError
+            If *value* is not a supported interpolation method.
+        """
         if value not in METHODS:
             raise ValueError(f"Method `{value}` not found in the method options: {METHODS}")
         self._method = value
@@ -163,6 +192,19 @@ class Aligner:
 
     @gaussian_ratio.setter
     def gaussian_ratio(self, value: float):
+        """Validate and set the Gaussian window ratio.
+
+        Parameters
+        ----------
+        value : float
+            Ratio that determines the width of the window around each
+            reference peak; must be positive.
+
+        Raises
+        ------
+        ValueError
+            If *value* is not strictly positive.
+        """
         if value <= 0:
             raise ValueError("Value of 'ratio' must be above 0!")
         self._gaussian_ratio = value
@@ -174,6 +216,19 @@ class Aligner:
 
     @gaussian_resolution.setter
     def gaussian_resolution(self, value: float):
+        """Validate and set the Gaussian resolution (number of points).
+
+        Parameters
+        ----------
+        value : float
+            Number of points used to sample each Gaussian pulse; must be
+            positive.
+
+        Raises
+        ------
+        ValueError
+            If *value* is not strictly positive.
+        """
         if value <= 0:
             raise ValueError("Value of 'resolution' must be above 0!")
         self._gaussian_resolution = value
@@ -185,6 +240,13 @@ class Aligner:
 
     @gaussian_width.setter
     def gaussian_width(self, value: float):
+        """Set the width (standard deviation) of the Gaussian pulses.
+
+        Parameters
+        ----------
+        value : float
+            Standard deviation of each Gaussian pulse in X units.
+        """
         self._gaussian_width = value
 
     @property
@@ -194,6 +256,18 @@ class Aligner:
 
     @n_iterations.setter
     def n_iterations(self, value: int):
+        """Validate and set the number of optimisation iterations.
+
+        Parameters
+        ----------
+        value : int
+            Number of iterations; must be a positive integer.
+
+        Raises
+        ------
+        ValueError
+            If *value* is not a positive integer.
+        """
         if value < 1 or not isinstance(value, int):
             raise ValueError("Value of 'iterations' must be above 0 and be an integer!")
         self._n_iterations = value
@@ -205,6 +279,19 @@ class Aligner:
 
     @grid_steps.setter
     def grid_steps(self, value: int):
+        """Validate and set the number of grid-search steps.
+
+        Parameters
+        ----------
+        value : int
+            Number of steps per dimension of the multi-resolution grid;
+            must be a positive integer.
+
+        Raises
+        ------
+        ValueError
+            If *value* is not a positive integer.
+        """
         if value < 1 or not isinstance(value, int):
             raise ValueError("Value of 'iterations' must be above 0 and be an integer!")
         self._grid_steps = value
@@ -216,6 +303,18 @@ class Aligner:
 
     @shift_range.setter
     def shift_range(self, value: ty.Tuple[float, float]):
+        """Validate and set the allowed shift range.
+
+        Parameters
+        ----------
+        value : tuple of float
+            ``(min_shift, max_shift)`` pair. The two bounds must differ.
+
+        Raises
+        ------
+        ValueError
+            If *value* does not contain exactly two distinct values.
+        """
         if len(value) != 2:
             raise ValueError(
                 "Number of 'shift_values' is not correct. Shift range accepts" " numpy array with two values."
@@ -231,6 +330,20 @@ class Aligner:
 
     @weights.setter
     def weights(self, value: ty.Optional[ty.Iterable[float]]):
+        """Validate and set the weights associated with each reference peak.
+
+        Parameters
+        ----------
+        value : iterable of float or None
+            One weight per reference peak. ``None`` assigns equal weights
+            of one to every peak.
+
+        Raises
+        ------
+        ValueError
+            If *value* is not iterable or its length does not match the
+            number of peaks.
+        """
         if value is None:
             value = np.ones(self.n_peaks)
         if not isinstance(value, ty.Iterable):
@@ -340,7 +453,20 @@ class Aligner:
         return shift_opt, scale_opt
 
     def apply(self, return_shifts: bool = None):
-        """Align the signals against the computed values"""
+        """Align the signals against the computed shift/scale parameters.
+
+        Parameters
+        ----------
+        return_shifts : bool, optional
+            When ``True``, return ``(aligned_data, shift_values)``; when
+            ``False``, return only the aligned data. ``None`` keeps the value
+            configured at construction time.
+
+        Returns
+        -------
+        np.ndarray or tuple
+            The aligned signals, optionally together with the applied shifts.
+        """
         if not self._computed:
             warnings.warn("Aligning data without computing optimal alignment parameters", UserWarning)
         self._return_shifts = return_shifts if return_shifts is not None else self._return_shifts

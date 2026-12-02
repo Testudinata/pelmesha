@@ -1,11 +1,10 @@
 from pelmesha.cookbook import Configs, PreparedDataSource, PipelineConfigurator, KDEConfigs
 from pelmesha.filling import DataSource
-from pelmesha.dough import Indexator, SliceIndexator
-from pelmesha.kneading import _compute_KDE, FWHM_TO_SIGMA_FACTOR
+from pelmesha.dough import Indexator, SliceIndexator, _run_with_file_ids, _skipped_roi_marker, MultiProcessorManager, ProgressConfig
+from pelmesha.kneading import _compute_KDE, FWHM_TO_SIGMA_FACTOR, _get_kde_func, _prepare_kde_segments, _merge_kde_segments, segment_probability_distribution
 from pelmesha.utensils import _summerize_kde_mz, _consensing_peaks, apply_kde_mzcorrection, _frequency_filtration, _consensus_peaks_summary, show_df, _nunique_summary, _index_to_segment, mspeaks_KD
 from sklearn.preprocessing import normalize
 from itertools import pairwise
-import pyarrow.parquet as pq
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -18,11 +17,15 @@ import yaml
 import warnings
 from functools import partial
 from typing import Callable
-from multiprocessing import Pool, cpu_count
+from multiprocessing import cpu_count
 from tqdm.auto import tqdm
 from h5py import File
 from urllib.parse import quote
-import sys
+from typing import Literal, Callable
+
+
+ProcessType = Literal["process", "peakpick", "alldata"]
+
 
 class DataSet:
     # TODO:
@@ -145,6 +148,9 @@ class DataSet:
             Processing configs to apply. Default ``None``.
         kde_configs : KDEConfigs | dict[str, KDEConfigs] | None, optional
             KDE configs to apply. Default ``None``.
+        rebuild_metadata : bool, optional
+            Force re-creation of the reference metadata even if it already
+            exists. Default ``False``.
         draw_mz_discretization : bool, optional
             Whether to draw the interpolation result of the m/z scale
             discretization while (re)building metadata. Default ``False``.
@@ -213,6 +219,16 @@ class DataSet:
         return_weight : bool, optional
             Whether to store the occurrence weights of selected peaks
             (default ``True``).
+        return_width : bool, optional
+            Whether to store the width (FWHM) of the selected peaks
+            (default ``True``).
+        pdf_fwhm_merge_factor : float, optional
+            Merge factor applied to the FWHM when building the peak density
+            and selecting reference peaks (default ``0.85``).
+        allowed_indices : np.ndarray | None, optional
+            Restrict peak picking to these ROI index segments (default ``None``).
+        allowed_coords : list[dict] | dict | None, optional
+            Restrict peak picking to these coordinates (default ``None``).
         free_cpus : int, optional
             Number of CPUs to reserve for other tasks (default ``1``).
         Ram_GB_limit : float, optional
@@ -268,7 +284,6 @@ class DataSet:
                 f"Available ROIs: {list(roi_metadata.index)}."
             )
 
-        pipeline = Pipeline(ref_source)
         print(f"Processing REFERENCE SAMPLE {sample}...")
 
         sample_peaks: dict[str, pd.DataFrame] = {}
@@ -280,20 +295,15 @@ class DataSet:
             idxs = pipeline._filter_roi_segments(r,
                                     allowed_indices = allowed_indices,
                                     allowed_coords = allowed_coords)
-            peakpicking_stream = pipeline._multistream_pipeline(
-                pipeline._peakpick_wrapper,
-                roi=r,
-                cpu_num=cpu_num,
-                Ram_GB_limit=Ram_GB_limit,
-                dtypeconv=dtypeconv,
-                idxs = idxs
-            )
-            multiindex_keys.append((sample, r))
-            _, headers_list = next(peakpicking_stream)
-
+            _, headers_list, partial_pickpeaker = Pipeline._prepare_roi_worker(prepdata= ref_source,
+                                                                               roi= r,
+                                                                               process_wrapper= Pipeline._peakpick_wrapper,
+                                                                               process_wrapperType= 'peakpick',
+                                                                               dtypeconv= dtypeconv)
             dict_peak = {}
-            for n, peaklists in enumerate(peakpicking_stream):
-                dict_peak[n] = peaklists
+            with Pool(cpu_num) as p:
+                for n, peaklists in enumerate(p.imap_unordered(partial_pickpeaker, idxs)):
+                    dict_peak[n] = peaklists
             if not dict_peak:
                 raise RuntimeError(
                     f"Peak picking produced no data for ROI '{r}' of sample "
@@ -545,7 +555,31 @@ class DataSet:
 
     def _add_single_source(self, path, config = None, kde_configs = None, rebuild_metadata = False,
                            draw_mz_discretization: bool = False, **kwargs):
-        """Internal: add a single source with duplicate protection."""
+        """Internal: add a single source with duplicate protection.
+
+        Parameters
+        ----------
+        path : str
+            Path to the data file to add.
+        config : dict | str | PipelineConfigurator | None, optional
+            Processing config for the new source. Default ``None``.
+        kde_configs : KDEConfigs | dict | None, optional
+            KDE configs for the new source. Default ``None``.
+        rebuild_metadata : bool, optional
+            Force re-creation of the metadata file. Default ``False``.
+        draw_mz_discretization : bool, optional
+            Whether to draw the m/z discretization diagnostic plots while
+            (re)building metadata. Default ``False``.
+        **kwargs
+            Additional overrides forwarded to the ``PreparedDataSource``.
+
+        Raises
+        ------
+        FileNotFoundError
+            If *path* does not exist.
+        ValueError
+            If a sample with the same derived name already exists.
+        """
         if not os.path.exists(path):
             raise FileNotFoundError(f"Source path does not exist: {path}")
         sample_name = os.path.splitext(os.path.basename(path))[0]
@@ -609,10 +643,19 @@ class DataSet:
             If ``None``, uses ``['.imzML', '.mzXML', '.cdf']``.
         :param config: Config to apply to all discovered sources. If ``None``, each source
             will try to load its own saved config.
+        :param kde_configs: KDE configs to apply to all discovered sources.
+        :param rebuild_metadata: Force re-creation of the metadata files even
+            if they already exist. Default ``False``.
+        :param draw_mz_discretization: Whether to draw the m/z discretization
+            diagnostic plots while (re)building metadata. Default ``False``.
+        :param kwargs: Additional overrides forwarded to the sources.
 
         :type path_list: list
         :type extensions: list or None
         :type config: dict or str or None
+        :type kde_configs: KDEConfigs or dict or None
+        :type rebuild_metadata: bool
+        :type draw_mz_discretization: bool
         """
         if extensions is None:
             from pelmesha.filling import SUPPORTED_FILE_EXTENSIONS
@@ -641,6 +684,14 @@ class DataSet:
                 warnings.warn(f"Skipping {path}: {type(e).__name__} {e}")
 
     
+    def _ensure_not_empty(self) -> None:
+        """Raise if no data sources have been added to the DataSet."""
+        if not self.sources:
+            raise RuntimeError(
+                "DataSet is empty: no data sources have been added. "
+                "Use DataSet.add_sources(...) to add sources before running data processing."
+            )
+
     def save_configs(self): 
         """
         Save the current config for each source to its ``processed_pelmesha/<sample_name>_processing_recipe.yaml`` file.
@@ -698,10 +749,12 @@ class DataSet:
         
         Parameters
         ----------
+        sample_name : list | str | None, optional
+            Sample name(s) to process. ``None`` processes all sources.
         free_cpus : int, optional
             Number of CPUs to leave free (default 1).
         draw : bool, optional
-            Whether to draw processing results (default False).
+            Whether to draw processing results (default True).
         draw_mz_range : tuple[float, float] | None, optional
             m/z range for drawing (default None).
         draw_spectrum_idx : int | None, optional
@@ -719,14 +772,10 @@ class DataSet:
         --------
         Pipeline.process : The underlying processing method.
         """
-        if sample_name is None:
-            sample_name = list(self.sources.keys())
-        elif isinstance(sample_name, str):
-            sample_name = [sample_name]
+        self._ensure_not_empty()
 
-        for sample in sample_name:
-            print(f"Processing SAMPLE {sample}...")
-            Pipeline(self.sources[sample]).process(
+        Pipeline(self).process(
+                sample_name = sample_name,
                 free_cpus=free_cpus,
                 draw=draw,
                 draw_mz_range=draw_mz_range,
@@ -745,60 +794,67 @@ class DataSet:
                 draw: bool = True, 
                 draw_mz_range: tuple[float, float] | None = None,
                 draw_spectrum_idx: int | None = None,
+                draw_max_sources: int| None = 10,
                 Ram_GB_limit: float = 2,
-                h5chunk_size_MB: int = 10,
+                h5chunk_size_MB: int = 1,
                 dtypeconv: np.dtype | str | None = None,
                 **kwargs) -> None:
         """
-        Process all sources in the dataset through the Pipeline.
+        Run peak picking on all sources in the dataset through the Pipeline.
         
         For each source in the dataset, creates a Pipeline instance and
-        runs processing. See Pipeline.process for detailed parameter docs.
+        runs peak picking. See Pipeline.peakpick for detailed parameter docs.
         
         Parameters
         ----------
+        sample_name : list | str | None, optional
+            Sample name(s) to process. ``None`` processes all sources.
+        allowed_indices : np.ndarray | None, optional
+            Restrict peak picking to these ROI index segments (default None).
+        allowed_coords : np.ndarray | None, optional
+            Restrict peak picking to these coordinates (default None).
         free_cpus : int, optional
             Number of CPUs to leave free (default 1).
         draw : bool, optional
-            Whether to draw processing results (default False).
+            Whether to draw processing results (default True).
         draw_mz_range : tuple[float, float] | None, optional
             m/z range for drawing (default None).
         draw_spectrum_idx : int | None, optional
             Spectrum index for drawing (default None).
+        draw_max_sources : int | None, optional
+            Maximum number of sources to draw (default 10).
         Ram_GB_limit : float, optional
             RAM limit in GB (default 2).
         h5chunk_size_MB : int, optional
-            HDF5 chunk size in MB (default 10).
+            HDF5 chunk size in MB (default 1).
         dtypeconv : np.dtype | str | None, optional
             Data type conversion (default None).
         **kwargs
-            Additional arguments forwarded to Pipeline.process.
+            Additional arguments forwarded to Pipeline.peakpick.
         
         See Also
         --------
-        Pipeline.process : The underlying processing method.
+        Pipeline.peakpick : The underlying peak-picking method.
         """
-        if sample_name is None:
-            sample_name = list(self.sources.keys())
-        elif isinstance(sample_name, str):
-            sample_name = [sample_name]
-
-        for sample in sample_name:
-            print(f"Processing SAMPLE {sample}...")
-            Pipeline(self.sources[sample]).peakpick(allowed_indices = allowed_indices,
-                                                    allowed_coords = allowed_coords,
-                                                    free_cpus=free_cpus,
-                                                    draw=draw,
-                                                    draw_mz_range=draw_mz_range,
-                                                    draw_spectrum_idx=draw_spectrum_idx,
-                                                    Ram_GB_limit=Ram_GB_limit,
-                                                    h5chunk_size_MB=h5chunk_size_MB,
-                                                    dtypeconv=dtypeconv,
-                                                    **kwargs
-                                                )
+        self._ensure_not_empty()
+        Pipeline(self).peakpick(sample_name = sample_name,
+                                allowed_indices = allowed_indices,
+                                allowed_coords = allowed_coords,
+                                free_cpus=free_cpus,
+                                draw=draw,
+                                draw_mz_range=draw_mz_range,
+                                draw_spectrum_idx=draw_spectrum_idx,
+                                draw_max_sources=draw_max_sources,
+                                Ram_GB_limit=Ram_GB_limit,
+                                h5chunk_size_MB=h5chunk_size_MB,
+                                dtypeconv=dtypeconv,
+                                **kwargs
+                            )
     def estimate_peak_density_kde(self, 
                                   sample_name: list | str | None = None,
                                   free_cpus: int = 1,
+                                  max_processing_batches_order: int = 3,
+                                  max_secondary_pbars: int = 3,
                                   draw: bool = True,
                                   draw_borders: float = 1.5) -> None:
         """
@@ -807,37 +863,35 @@ class DataSet:
         Parameters
         ----------
         sample_name : list | str | None, optional
-            Sample name (default None).
+            Sample name(s) to process. ``None`` processes all sources.
         free_cpus : int, optional
             Number of CPUs to leave free (default 1).
+        max_processing_batches_order : int, optional
+            Maximum number of batches buffered for processing (default 3).
+        max_secondary_pbars : int, optional
+            Maximum number of secondary progress bars (default 3).
         draw : bool, optional
-            Whether to draw processing results (default False).
-        draw_mz_range : tuple[float, float] | None, optional
-            m/z range for drawing (default None).
-        draw_spectrum_idx : int | None, optional
-            Spectrum index for drawing (default None).
-        Ram_GB_limit : float, optional
-            RAM limit in GB (default 2).
-        h5chunk_size_MB : int, optional
-            HDF5 chunk size in MB (default 10).
-        dtypeconv : np.dtype | str | None, optional
-            Data type conversion (default None).
+            Whether to draw the peak-density results (default True).
+        draw_borders : float, optional
+            Border width (in m/z) used when drawing a randomly chosen peak
+            (default 1.5).
         
         See Also
         --------
-        Pipeline.process : The underlying processing method.
+        Pipeline.estimate_peak_density_kde : The underlying method.
         """
+        self._ensure_not_empty()
         if sample_name is None:
             sample_name = list(self.sources.keys())
         elif isinstance(sample_name, str):
             sample_name = [sample_name]
 
-        for sample in sample_name:
-            print(f"Estimating peak density for SAMPLE {sample}...")
-            source = self.sources[sample]
-            Pipeline(source).estimate_peak_density_kde(free_cpus=free_cpus,
-                                                       draw=draw,
-                                                       draw_borders=draw_borders)
+        Pipeline(self).estimate_peak_density_kde(sample_name=sample_name,
+                                                free_cpus=free_cpus,
+                                                max_processing_batches_order=max_processing_batches_order,
+                                                max_secondary_pbars=max_secondary_pbars,
+                                                draw=draw,
+                                                draw_borders=draw_borders)
     
     def feature_matrix(self,
                         samples: list[str] | None = None,
@@ -864,8 +918,12 @@ class DataSet:
         
         Parameters
         ----------
-        rois : dict
-            Dictionary of ROIs to process. Example: {sample_name: [roi_name, ...]}.
+        samples : list[str] | None, optional
+            Sample name(s) to include. ``None`` includes all samples.
+        rois : str | list[str] | None, optional
+            ROI name(s) to include. ``None`` includes all ROIs.
+        sample_rois_map : dict[str, list[str]] | None, optional
+            Explicit mapping of sample name to the list of ROI names to use.
         countf : int, optional
             Number of features to keep (default 10).
         countf_rel : float, optional
@@ -898,19 +956,28 @@ class DataSet:
         save_binning_rule : bool, optional
             Whether to save the binning-rule table (``peak_mz``,
             ``bin_left_edge``, ``bin_right_edge``, ``pdf_y``) next to the
-            feature matrix file (default True). Only applies when
+            feature matrix file (default False). Only applies when
             ``save_path`` is given.
         binning_rule_save_path : str | None, optional
             Explicit path for the binning-rule table. When ``None``, it is
             derived from ``save_path`` as
             ``<dataset_stem>_binning_rule.parquet`` in the same directory
             (default None).
+        show_stats : bool, optional
+            Whether to print feature-matrix statistics (default True).
+        local_roi_idx : bool, optional
+            If ``True``, spectrum indices are stored per ROI (local); if
+            ``False`` (default), they are global spectrum indices.
+        merge_with_coords : bool, optional
+            Whether to merge pixel coordinates into the feature matrix
+            (default False).
         
         Returns
         -------
         pd.DataFrame
             Feature matrix.
         """
+        self._ensure_not_empty()
         
         return Pipeline.feature_matrix(self,
                                        samples = samples,
@@ -1154,6 +1221,7 @@ class DataSet:
         dtypeconv : numpy.dtype, optional
             If not None, convert the data to the given dtype.
         """
+        self._ensure_not_empty()
         if sources is None:
             sources = list(self.sources.keys())
         if isinstance(sources, str):
@@ -1308,8 +1376,8 @@ class DataSet:
         str
             E.g. ``"DataSet: 3 files, 11 ROIs"``.
         """
-        total_rois = sum(len(source.rois) for source in self.sources.values())
-        return f"DataSet: {len(self.sources)} files, {total_rois} ROIs"
+        self._total_rois = sum(len(source.rois) for source in self.sources.values())
+        return f"DataSet: {len(self.sources)} files, {self._total_rois} ROIs"
 
     def __repr__(self):
         """
@@ -1509,6 +1577,13 @@ class DataSet:
                 s._datasource.close()
     
 class Drawer():
+    """Rendering helpers for raw, processed, peak-density and KDE-correction plots.
+
+    A :class:`Drawer` wraps a single data source (raw or prepared) and exposes
+    methods that draw its spectra, detected peaks, peak-density maps and
+    m/z-correction diagnostics, either on a new figure or on supplied axes.
+    """
+
     def __init__(self, datasource: "str | DataSource | PreparedDataSource"):
         """
         Initialize a Drawer for a single data source.
@@ -1552,6 +1627,21 @@ class Drawer():
                   mz_range: tuple[float, float] | None = None,
                   spectrum_idx: int | None = None,
                   axes: plt.Axes | None = None):
+        """Plot the raw (unprocessed) mass spectrum of a single spectrum.
+
+        Parameters
+        ----------
+        roi : str, optional
+            ROI name used for the plot title; inferred from *spectrum_idx* when
+            omitted.
+        mz_range : tuple of float, optional
+            ``(min_mz, max_mz)`` window to display. ``None`` shows the full
+            spectrum.
+        spectrum_idx : int, optional
+            Index of the spectrum to draw.
+        axes : plt.Axes, optional
+            Axes to draw on. When ``None``, a new wide figure is created.
+        """
         datasource = self.datasource
         if axes is None:    
             plt.figure().set_figwidth(25)
@@ -1704,6 +1794,9 @@ class Drawer():
             Axes to draw on. Default ``None``.
         configs_path : str | None, optional
             Path to configs to use instead of the stored ones. Default ``None``.
+        draw_raw : bool, optional
+            Whether to overlay the raw (unprocessed) spectrum in addition to
+            the processed one. Default ``True``.
         """
         if roi is None:
             roi = list(self.datasource.roi_metadata.index)
@@ -1717,7 +1810,7 @@ class Drawer():
             prepdata = PreparedDataSource(self.datasource, configs_source= configs_path)
         else:
             prepdata = self.prepdata
-        pipeline = Pipeline(prepdata)
+        # pipeline = Pipeline(prepdata)
         datasource = self.datasource
         roi_metadata = datasource.roi_metadata
         for r in roi:
@@ -1727,10 +1820,16 @@ class Drawer():
                 spectrum_idx = list(idxs)[np.random.randint(0,idxs.count)]
             else:
                 spectrum_idx = draw_spectrum_idx
+            _, headers, partial_procfunc = Pipeline._prepare_roi_worker(prepdata= prepdata, 
+                                                                         roi=r,
+                                                                         process_wrapper= Pipeline._alldata_wrapper, 
+                                                                         process_wrapperType="alldata",
+                                                                         dtypeconv=dtypeconv)
+            mz_dict, intensity_dict, peaklist = partial_procfunc(spectrum_idx)
 
-            processing_stream = pipeline._multistream_pipeline(Pipeline._alldata_wrapper, r, idxs = spectrum_idx, dtypeconv=dtypeconv)
-            _, headers = next(processing_stream)
-            mz_dict, intensity_dict, peaklist = next(processing_stream)
+            # processing_stream = pipeline._multistream_pipeline(Pipeline._alldata_wrapper, r, idxs = spectrum_idx, dtypeconv=dtypeconv)
+            # _, headers = next(processing_stream)
+            # mz_dict, intensity_dict, peaklist = next(processing_stream)
             mz = mz_dict[spectrum_idx]
             mz_crop_range  = prepdata[r]["modify_raw_spectrum"]["mz_crop_range"]
             if mz_crop_range is not None and draw_mz_range is None:
@@ -1805,10 +1904,9 @@ class Drawer():
                 if self.prepdata is None:
                     raise ValueError("No processed spectra path or configs to get processed spectrum")
                 else:
-                    pipeline = Pipeline(self.prepdata)
-                    stream = pipeline._multistream_pipeline(Pipeline._alldata_wrapper,r, cpu_num=1, idxs = spectrum_idx)
-                    mz, headers = next(stream)
-                    mz_dict, intensity_dict, peaklist_streamed = next(stream)
+                    mz, headers, worker = Pipeline._prepare_roi_worker(self.prepdata, r, Pipeline._alldata_wrapper, 'alldata')
+                    mz_dict, intensity_dict, peaklist_streamed = worker(spectrum_idx)
+                    
                     mz = mz_dict[spectrum_idx]
                     data_int = intensity_dict[spectrum_idx].squeeze()
                     mz_crop_range  = self.prepdata[r]["modify_raw_spectrum"]["mz_crop_range"]
@@ -1926,7 +2024,38 @@ class Drawer():
                             draw_mz_borders = None,
                             flipped_kde_density: bool = False,
                             axes: plt.Axes | None = None) -> plt.Axes:
-        
+        """Draw a KDE density and the corresponding m/z-correction diagnostics.
+
+        Renders the KDE density over the m/z axis and overlays the feature
+        matrix points/peak bins so that the applied m/z correction can be
+        inspected visually.
+
+        Parameters
+        ----------
+        feature_matrix : pd.DataFrame
+            Feature matrix containing the peak m/z values to display.
+        kde_mz : np.ndarray
+            m/z grid on which *kde_density* was evaluated.
+        kde_density : np.ndarray
+            KDE density values aligned with *kde_mz*.
+        countf_rel : float, optional
+            Relative count filter used for the plot annotation.
+        countf : int, optional
+            Absolute count filter used for the plot annotation.
+        filter_mz_mask : np.ndarray of bool, optional
+            Mask selecting which m/z values to include.
+        draw_mz_borders : tuple of float, optional
+            ``(min_mz, max_mz)`` window to draw. Defaults to the full KDE range.
+        flipped_kde_density : bool, optional
+            Whether to flip the KDE density vertically.
+        axes : plt.Axes, optional
+            Axes to draw on. When ``None``, a new figure is created.
+
+        Returns
+        -------
+        plt.Axes
+            The axes containing the plot.
+        """
         formatter = AbsoluteFormatter(useMathText=True)
         formatter.set_scientific(True)
         formatter.set_powerlimits((-3, 3))
@@ -2099,7 +2228,6 @@ class Drawer():
                                   filter_mz_mask: np.ndarray[bool] | None = None,
                                   draw_mz_borders: tuple[float, float] | None = None,
                                   y_axis: str | None = None,
-                                  n_px: int = 15000,
                                   ppm_vmin: float | None = None,
                                   ppm_vmax: float | None = None,
                                   cmap: str | None = None,
@@ -2309,6 +2437,7 @@ class Drawer():
         tick_rows = np.arange(0, n_y, step)
         axes.set_yticks(tick_rows + 0.5)
         def _ylab(v):
+            """Format a y-axis label value for display."""
             if isinstance(v, (str, np.str_)):
                 return v
             if isinstance(v, tuple):
@@ -2429,56 +2558,55 @@ class AbsoluteFormatter(ticker.ScalarFormatter):
         """
         # Main method: take abs(x) and pass it to the standard parent.
         return super().__call__(abs(x), pos)
-
+    
 class Pipeline:
     """
     Unified orchestrator for running MSI data processing.
 
-    Wraps a :class:`PreparedDataSource` and runs the processing, peak
-    picking, and KDE density estimation steps using the pipeline functions
-    stored in the per-ROI configs. Also builds feature matrices across a
-    whole :class:`DataSet`.
+    Wraps a :class:`DataSet` and runs the processing, peak picking, and KDE
+    density-estimation steps using the pipeline functions stored in each
+    source's per-ROI configs. Also builds feature matrices across the whole
+    :class:`DataSet`.
     """
     def __init__(self,
-                 prepdata: "PreparedDataSource"):
+                 dataset: DataSet):
         """
-        Initialize a Pipeline for a prepared data source.
+        Initialize a Pipeline for a dataset.
 
-        Pipeline is a thin orchestrator that accepts a
-        :class:`PreparedDataSource` and runs the processing, peak-picking,
-        and KDE density-estimation steps using the per-ROI pipeline functions
-        stored in the configuration object.
+        Pipeline is a thin orchestrator that accepts a :class:`DataSet` and
+        runs the processing, peak-picking, and KDE density-estimation steps
+        using the per-ROI pipeline functions stored in each source's
+        configuration.
 
         Parameters
         ----------
-        prepdata : PreparedDataSource
-            The prepared data source with its datasource and pipeline
-            functions.
+        dataset : DataSet
+            The dataset whose sources are processed.
 
         Raises
         ------
         ValueError
-            If *prepdata* is not a :class:`PreparedDataSource`.
+            If *dataset* is not a :class:`DataSet`.
         """
-        if isinstance(prepdata, PreparedDataSource):
-            self.prepdata = prepdata
-            self.roi_configs = prepdata.roi_configs
-            self._configs_source_path = prepdata._configs_source_path
-            self._datasource = prepdata._datasource
+        if isinstance(dataset, DataSet):
+            self.ds = dataset
         else:
             raise ValueError(
-                "Provide a PreparedDataSource."
+                "Provide a DataSet object."
             )
 
     def process(self,
+                sample_name: str | list[str] | None = None,
                 allowed_indices: np.ndarray | None = None,
                 allowed_coords: list[dict] | dict | None = None,
-                free_cpus: int = 1, 
+                free_cpus: int = 1,
+                max_processing_batches_order: int = 3,
+                max_secondary_pbars: int = 2, 
                 draw: bool = False, 
                 draw_mz_range: tuple[float, float] | None = None,
                 draw_spectrum_idx: int | None = None,
                 Ram_GB_limit: float = 2,
-                h5chunk_size_MB: int = 10,
+                h5chunk_size_MB: int = 1,
                 dtypeconv: np.dtype | str | None = None):
         """
         Process the spectra of every ROI and write them to an HDF5 file.
@@ -2492,8 +2620,18 @@ class Pipeline:
 
         Parameters
         ----------
+        sample_name : str | list[str] | None, optional
+            Sample name(s) to process. ``None`` processes all sources.
+        allowed_indices : np.ndarray | None, optional
+            Restrict processing to these ROI index segments (default None).
+        allowed_coords : list[dict] | dict | None, optional
+            Restrict processing to these coordinates (default None).
         free_cpus : int, optional
             Number of CPUs to leave free (default 1).
+        max_processing_batches_order : int, optional
+            Maximum number of batches buffered for processing (default 3).
+        max_secondary_pbars : int, optional
+            Maximum number of secondary progress bars (default 2).
         draw : bool, optional
             Whether to draw the processed spectra (default False).
         draw_mz_range : tuple[float, float] | None, optional
@@ -2503,67 +2641,126 @@ class Pipeline:
         Ram_GB_limit : float, optional
             RAM limit in GB for batch processing (default 2).
         h5chunk_size_MB : int, optional
-            HDF5 chunk size in MB (default 10).
+            HDF5 chunk size in MB (default 1).
         dtypeconv : np.dtype | str | None, optional
             Data type conversion (default None).
         """
-        datasource = self._datasource
+        ds_samples = list(self.ds.sources.keys())
+        if sample_name is None:
+            sample_name = ds_samples
+        else: 
+            if isinstance(sample_name, str):
+                sample_name = [sample_name]
+            sample_name = list(dict.fromkeys(sample_name))
+            missing = set(sample_name) - self.ds.sources.keys()
+            if missing:
+                warnings.warn(
+                    f"Unknown sample_name(s): {sorted(missing)}. "
+                    f"Available: {list(self.ds.sources.keys())}"
+                )
+        cpu_num = max(1, cpu_count() - free_cpus)
         
-        hdf5_save_path = self._default_save_path("processed_spectra.hdf5")
-        if os.path.exists(hdf5_save_path):
-            os.remove(hdf5_save_path)
+        main_pbar = tqdm(total=len(sample_name), desc="Samples progress", unit="sample")
+        pbar_conf = ProgressConfig(max_secondary=max_secondary_pbars)
+        mp_man = MultiProcessorManager(main_pbar, 
+                                       cpu_num,
+                                       max_processing_batches_order, 
+                                       pbar_conf)
+        mp_man.set_batching_thread(Pipeline._datasources_batcher,
+                                   self.ds, 
+                                   sample_name, 
+                                   self._procfunc_wrapper,
+                                   'process',
+                                   cpu_num, 
+                                   allowed_indices, 
+                                   allowed_coords, 
+                                   Ram_GB_limit, 
+                                   dtypeconv)
+        try:
+            for file_id, roi,(loc_idxs, proc_intensity) in mp_man: # Getting results from the MultiProcessorManager by iter
+                job = mp_man.jobs.get(file_id)
+                if job is None:          # job already closed (close() from update())
+                    continue
+                part = job.parts[roi]
+                job_meta = job.meta
+                roi_meta = part.meta
+                # Choose the hdf5 file to write to
+                if job.writer is not None:
+                    hdf5 = job.writer
+                    datasource = job_meta['datasource']
+                else: # if the file_id's writer to hdf5 file is not created, create a new hdf5 file
+                    datasource = job_meta['datasource']
+                    
+                    hdf5_save_path = datasource._default_save_path("processed_spectra.hdf5")
+                    if os.path.exists(hdf5_save_path):
+                        os.remove(hdf5_save_path)
+                    os.makedirs(os.path.dirname(hdf5_save_path), exist_ok=True)
 
-        cpu_num = cpu_count()-free_cpus
-        roi_metadata = datasource.roi_metadata
-
-        if dtypeconv is None:
-            dtypeconv = datasource.metadata.iloc[0]["dtype_raw"]
-        dtypeconv = np.dtype(dtypeconv)
-        bytes_flsize = dtypeconv.itemsize
-        chunk_size_by_elements = int(max(1,np.ceil(h5chunk_size_MB*(1024**2)/bytes_flsize)))
-        for roi in roi_metadata.index:
-            idxs = self._filter_roi_segments(roi,
-                                             allowed_indices = allowed_indices,
-                                             allowed_coords = allowed_coords)
-            if idxs is not None and not idxs:
-                warnings.warn(f"Skipping {roi}")
-                continue
-            processing_stream = self._multistream_pipeline(self._procfunc_wrapper,
-                                                           roi = roi,
-                                                           cpu_num = cpu_num,
-                                                           Ram_GB_limit = Ram_GB_limit,
-                                                           dtypeconv = dtypeconv,
-                                                           idxs= idxs)
-            gen_mz, headers_list = next(processing_stream)
-            if gen_mz is None:
-                processing_stream.close()
-                warnings.warn(f"Discontinuous data detected for sample '{datasource.sample_name}' (ROI: {roi}). "  
-                              "Resampling is required before writing to HDF5.")
+                    job.writer = hdf5 = File(hdf5_save_path, "a")
                 
-                continue
-            
-            with File(hdf5_save_path,"a") as hdf5:
-                dots_num = len(gen_mz)
-                hdf5.create_dataset(roi+"/int", (Indexator(roi_metadata.loc[roi,"idxroi"]).count, dots_num), chunks=(int(chunk_size_by_elements/dots_num), dots_num), dtype = dtypeconv)
-                hdf5.create_dataset(roi+"/mz", data = gen_mz, dtype = dtypeconv)
-                
-                for loc_idxs, proc_intensity in processing_stream:
-                
-                    hdf5[roi]["int"][next(loc_idxs.__iter__()),:] = proc_intensity
-                    # hdf5[roi]["int"][loc_idxs,:] = proc_intensity
+                if roi not in hdf5.keys():
+                    # spectra_count = Indexator(datasource.roi_metadata.loc[roi,"idxroi"]
+                    gen_mz = roi_meta["mz"]
+                    idxs = roi_meta["idxs"]
+                    dots_num  = len(gen_mz)
+                    loc_dtypeconv = roi_meta["dtypeconv"]
+                    bytes_flsize = loc_dtypeconv.itemsize
+                    chunk_size = int(max(1, np.ceil(h5chunk_size_MB*(1024**2)/(dots_num*bytes_flsize))))
 
-            if draw:
-                Drawer(self.prepdata).draw_processed_data(roi, draw_mz_range, draw_spectrum_idx)
+                    hdf5.create_dataset(roi,(Indexator(idxs).count, dots_num), chunks=(chunk_size, dots_num), dtype=loc_dtypeconv)
+                    hdf5.create_dataset(roi+"/mz", data = gen_mz, dtype = loc_dtypeconv)
 
-        self.prepdata.save()
+                    mp_man.create_secondary_pbar(job_id=file_id, 
+                                                 part_id=roi, 
+                                                 desc=f"Sample name \"{datasource.sample_name}\" roi \"{roi}\"", 
+                                                 unit='batches')           
+                
+                hdf5[roi]["int"][next(loc_idxs.__iter__()),:] = proc_intensity
+                
+                if mp_man.secondary_pbar_update(job_id=file_id, part_id=roi):
+                    if mp_man.finish_part(file_id):
+                        mp_man.release_job(file_id)
+        finally:
+            mp_man.close()
+
+        if draw:
+            if draw_max_sources is None:
+                draw_max_sources = len(self.ds.sources)
+            for n_source, (source_name, prepdata) in enumerate(self.ds.sources.items()):
+                if n_source >= draw_max_sources:
+                    break
+                print(f"Datasource {source_name}")
+                for roi in prepdata.roi_metadata.index:
+                    Drawer(prepdata).draw_processed_data(roi, draw_mz_range, draw_spectrum_idx)
+
+        
+
+        #     with File(hdf5_save_path,"a") as hdf5:
+        #         dots_num = len(gen_mz)
+        #         hdf5.create_dataset(roi+"/int", (Indexator(roi_metadata.loc[roi,"idxroi"]).count, dots_num), chunks=(int(chunk_size_by_elements/dots_num), dots_num), dtype = dtypeconv)
+        #         hdf5.create_dataset(roi+"/mz", data = gen_mz, dtype = dtypeconv)
+                
+        #         for loc_idxs, proc_intensity in processing_stream:
+                
+        #             hdf5[roi]["int"][next(loc_idxs.__iter__()),:] = proc_intensity
+        #             # hdf5[roi]["int"][loc_idxs,:] = proc_intensity
+
+        #     if draw:
+        #         Drawer(self.prepdata).draw_processed_data(roi, draw_mz_range, draw_spectrum_idx)
+
+        # self.prepdata.save()
         
 
     def peakpick(self,
+                 sample_name: str | list[str] | None = None,
                  allowed_indices: np.ndarray | None = None,
                  allowed_coords: np.ndarray | None = None,
                  free_cpus: int = 1,
+                 max_processing_batches_order: int = 3,
+                 max_secondary_pbars: int = 2,
                  draw: bool = False,
                  draw_mz_range: tuple[float, float] | None = None,
+                 draw_max_sources: int| None = 10,
                  draw_spectrum_idx: int | None = None,
                  Ram_GB_limit: float = 2,
                  h5chunk_size_MB: int = 10,
@@ -2577,13 +2774,25 @@ class Pipeline:
 
         Parameters
         ----------
+        sample_name : str | list[str] | None, optional
+            Sample name(s) to process. ``None`` processes all sources.
+        allowed_indices : np.ndarray | None, optional
+            Restrict peak picking to these ROI index segments (default None).
+        allowed_coords : np.ndarray | None, optional
+            Restrict peak picking to these coordinates (default None).
         free_cpus : int, optional
             Number of CPUs to leave free (default 1).
+        max_processing_batches_order : int, optional
+            Maximum number of batches buffered for processing (default 3).
+        max_secondary_pbars : int, optional
+            Maximum number of secondary progress bars (default 2).
         draw : bool, optional
             Whether to draw the processed spectra after peak picking
             (default False).
         draw_mz_range : tuple[float, float] | None, optional
             m/z range for drawing (default None).
+        draw_max_sources : int | None, optional
+            Maximum number of sources to draw (default 10).
         draw_spectrum_idx : int | None, optional
             Spectrum index for drawing (default None).
         Ram_GB_limit : float, optional
@@ -2593,63 +2802,219 @@ class Pipeline:
         dtypeconv : numpy.dtype | str | None, optional
             Data type conversion for processing (default None).
         """
-             
-        datasource = self._datasource
-        hdf5_save_path = self._default_save_path("peaklists.hdf5")
-        if os.path.exists(hdf5_save_path):
-            os.remove(hdf5_save_path)
-        os.makedirs(os.path.dirname(hdf5_save_path), exist_ok=True)
-        peaks_density_path = self._default_save_path("peaks_density.hdf5")
-        if os.path.exists(peaks_density_path):
-            os.remove(peaks_density_path)
+        ds_samples = list(self.ds.sources.keys())
+        if sample_name is None:
+            sample_name = ds_samples
+        else: 
+            if isinstance(sample_name, str):
+                sample_name = [sample_name]
+            sample_name = list(dict.fromkeys(sample_name))
+            available = self.ds.sources.keys()
+            missing = set(sample_name) - available
+            if missing:
+                warnings.warn(
+                    f"Unknown sample_name(s): {sorted(missing)}. "
+                    f"Available: {list(self.ds.sources.keys())}"
+                )
+            sample_name = [s for s in sample_name if s in available]
 
+        cpu_num = max(1, cpu_count() - free_cpus)
 
-        if dtypeconv is None:
-            dtypeconv = datasource.metadata.iloc[0]["dtype_raw"]
-        dtypeconv = np.dtype(dtypeconv)
-        cpu_num = cpu_count()-free_cpus
-        bytes_flsize = dtypeconv.itemsize
-        chunk_size_by_elements = int(max(1,np.ceil(h5chunk_size_MB*(1024**2)/bytes_flsize)))
-        
-        roi_metadata = datasource.roi_metadata
-
-
-        for roi in roi_metadata.index:
-                 
-            idxs = self._filter_roi_segments(roi,
-                                             allowed_indices = allowed_indices,
-                                             allowed_coords = allowed_coords)
-
-            if idxs is not None and len(idxs) == 0:
-                warnings.warn(f"Skipping sample {datasource.sample_name} ROI {roi}")
-                continue
-            peakpicking_stream = self._multistream_pipeline(self._peakpick_wrapper,
-                                                           roi = roi,
-                                                           cpu_num = cpu_num,
-                                                           Ram_GB_limit = Ram_GB_limit,
-                                                           dtypeconv = dtypeconv,
-                                                           idxs = idxs)
-            _, headers_list = next(peakpicking_stream)
-            
-            with File(hdf5_save_path,"a") as hdf5:
+        main_pbar = tqdm(total=len(sample_name), desc="Samples peakpicking", unit="sample")
+        pbar_conf = ProgressConfig(max_secondary=max_secondary_pbars)
+        mp_man = MultiProcessorManager(main_pbar, 
+                                       cpu_num, 
+                                       max_processing_batches_order,
+                                       pbar_conf)
+        mp_man.set_batching_thread(Pipeline._datasources_batcher,
+                                   self.ds, 
+                                   sample_name, 
+                                   self._peakpick_wrapper,
+                                   'peakpick',
+                                   cpu_num, 
+                                   allowed_indices, 
+                                   allowed_coords, 
+                                   Ram_GB_limit, 
+                                   dtypeconv)
+        try:
+            for file_id, roi, peaklists in mp_man: # Getting results from the MultiProcessorManager by iter
+                job = mp_man.jobs.get(file_id)
+                if job is None:          # job already closed (close() from update())
+                    continue
+                if peaklists is None:    # Skipped ROI marker
+                    if mp_man.finish_part(file_id):
+                        mp_man.release_job(file_id)
+                    continue
+                part = job.parts[roi]
+                job_meta = job.meta
+                roi_meta = part.meta
+                headers_list = roi_meta["headers"]
+                jobs_sample_name = job_meta['sample_name']
                 n_heads = len(headers_list)
-                hdf5.create_dataset(roi,(0, n_heads), maxshape = (None, n_heads), chunks=(chunk_size_by_elements/n_heads, n_heads), dtype=dtypeconv)
-                hdf5[roi].attrs["Column headers"] = headers_list
-                for peaklists in peakpicking_stream:
-                    list_size = len(peaklists)
-                    if list_size == 0:
-                        continue
+
+                # Choose the hdf5 file to write to
+                if job.writer is not None:
+                    hdf5 = job.writer
+                    
+                else: # if the file_id's writer to hdf5 file is not created, create a new hdf5 file
+                    hdf5_save_path = job_meta['hdf5_save_path']
+                    if os.path.exists(hdf5_save_path):
+                        os.remove(hdf5_save_path)
+                    os.makedirs(os.path.dirname(hdf5_save_path), exist_ok=True)
+                    peaks_density_path = job_meta['peaks_density_save_path']
+                    if os.path.exists(peaks_density_path):
+                        os.remove(peaks_density_path)
+                    job.writer = hdf5 = File(hdf5_save_path, "a")
+                
+                if roi not in hdf5.keys():
+                    loc_dtypeconv = roi_meta["dtypeconv"]
+                    bytes_flsize = loc_dtypeconv.itemsize
+                    chunk_size = int(max(1, np.ceil(h5chunk_size_MB*(1024**2)/(n_heads*bytes_flsize))))
+                    hdf5.create_dataset(roi,(0, n_heads), maxshape = (None, n_heads), chunks=(chunk_size, n_heads), dtype=loc_dtypeconv)
+                    hdf5[roi].attrs["Column headers"] = headers_list
+                    mp_man.create_secondary_pbar(job_id=file_id, 
+                                                 part_id=roi, 
+                                                 desc=f"Sample name \"{jobs_sample_name}\" roi \"{roi}\"", 
+                                                 unit='batches')           
+                
+                list_size = len(peaklists)
+                if list_size != 0:    
                     hdf5[roi].resize((hdf5[roi].shape[0] + list_size, n_heads))
                     hdf5[roi][-list_size:,:] = peaklists
-            if draw:
-                Drawer(self.prepdata).draw_processed_data(roi, draw_mz_range, draw_spectrum_idx)
+                
+                if mp_man.secondary_pbar_update(job_id=file_id, part_id=roi):
+                    if mp_man.finish_part(file_id):
+                        mp_man.release_job(file_id)
+        finally:
+            mp_man.close()
 
-        self.prepdata.save()
+        if draw:
+            if draw_max_sources is None:
+                draw_max_sources = len(self.ds.sources)
+            for n_source, source_name in enumerate(sample_name):
+                prepdata = self.ds.sources[source_name]
+                if n_source >= draw_max_sources:
+                    break
+                print(f"Datasource {source_name}")
+                for roi in prepdata.roi_metadata.index:
+                    Drawer(prepdata).draw_processed_data(roi, draw_mz_range, draw_spectrum_idx)
+
+            
+    @staticmethod
+    def _datasources_batcher(mp_man: MultiProcessorManager,
+                            ds: DataSet,
+                            sample_name: list[str],
+                            process_wrapper: Callable,
+                            process_wrapperType: ProcessType,
+                            cpu_num: int = 1,
+                            allowed_indices: list = None,
+                            allowed_coords: list = None,
+                            Ram_GB_limit: float = 2,
+                            dtypeconv: np.dtype | str | None = None):
+        """Producer that submits per-ROI processing jobs to the manager.
+
+        Iterates over the selected samples/ROIs, registers a job for each
+        source and enqueues batch partials that the manager executes (in
+        parallel when ``cpu_num > 1``).
+
+        Parameters
+        ----------
+        mp_man : MultiProcessorManager
+            Manager that executes and tracks the batches.
+        ds : DataSet
+            Dataset containing the sources to process.
+        sample_name : list of str
+            Names of the samples to process.
+        process_wrapper : Callable
+            Function executed for each batch.
+        process_wrapperType : ProcessType
+            Selects the processing stage (e.g. ``"process"``, ``"peakpick"``).
+        cpu_num : int, optional
+            Number of CPUs available. Default ``1``.
+        allowed_indices : list, optional
+            Restrict processing to these ROI indices.
+        allowed_coords : list, optional
+            Restrict processing to these ROI coordinates.
+        Ram_GB_limit : float, optional
+            Soft RAM budget (GB) used to size batches. Default ``2``.
+        dtypeconv : np.dtype or str, optional
+            Target dtype for intensities; inferred per source when ``None``.
+        """
+        for sample, prepdata in ds.sources.items():
+
+            datasource = prepdata._datasource
+            if sample not in sample_name:
+                continue
+            
+            if dtypeconv is None:
+                source_dtypeconv = datasource.metadata.iloc[0]["dtype_raw"]
+            else:
+                source_dtypeconv = dtypeconv
+            source_dtypeconv = np.dtype(source_dtypeconv)            
+            roi_metadata = datasource.roi_metadata
+            file_id = mp_man.get_id()
+
+            mp_man.register_job(job_id = file_id,
+                                n_parts = len(roi_metadata.index),
+                                meta = {"hdf5_save_path": datasource._default_save_path("peaklists.hdf5"),
+                                        "peaks_density_save_path": datasource._default_save_path("peaks_density.hdf5"),
+                                        "sample_name": datasource.sample_name})
+            
+            for roi in roi_metadata.index:
+                size_per_spec = None
+                prepared_process_wrapper = partial(_run_with_file_ids, process_wrapper, (file_id, roi))
+                idxs = Pipeline._filter_roi_segments(datasource,
+                                                     roi,
+                                                    allowed_indices = allowed_indices,
+                                                    allowed_coords = allowed_coords,
+                                                    log=mp_man.write)
+
+                if idxs is not None and not isinstance(idxs, (int, np.integer)) and len(idxs) == 0:
+                    mp_man.warn(f"Skipping sample {datasource.sample_name} ROI {roi}")
+                    if not mp_man.batch_queue_put((_skipped_roi_marker, [(file_id, roi)])):
+                        return
+                    continue 
+                if idxs is None:
+                    idxs = roi_metadata.loc[roi,"idxroi"]
+
+
+                mz, headers_list, partial_worker = Pipeline._prepare_roi_worker(prepdata, roi, 
+                                                                                prepared_process_wrapper,
+                                                                                process_wrapperType= process_wrapperType, # TODO слабое место - нужно как-то автоматизировать этот вопрос для универсальности батчера
+                                                                                dtypeconv = source_dtypeconv)
+
+                if isinstance(idxs, (int,np.integer)):
+                    idxs_batches = np.asarray([idxs, idxs + 1])
+                else:
+                    if mz is not None:
+                        size_per_spec = len(mz)
+                    idxs_batches = datasource.split_idxs(idxs = idxs,
+                                                            cpu_count=cpu_num, 
+                                                            Ramcap_GB = Ram_GB_limit, 
+                                                            size_per_spec = size_per_spec)
+                meta = {"headers": headers_list, 
+                       "dtypeconv": source_dtypeconv}
+                if process_wrapperType == "process":
+                    meta['mz'] = mz
+                    meta['idxs'] = idxs
+                mp_man.add_part(file_id, 
+                                roi, 
+                                len(idxs_batches), 
+                                meta = meta)
+                # mp_man._batch_queue.put((partial_worker, idxs_batches))
+                if not mp_man.batch_queue_put((partial_worker, idxs_batches)):
+                    return
+            prepdata.save()
+        mp_man.batch_queue_put(None)
 
     def estimate_peak_density_kde(self,
+                                  sample_name: str | list[str] | None = None,
                                   free_cpus: int = 1,
+                                  max_processing_batches_order: int = 3,
+                                  max_secondary_pbars: int = 3,
                                   draw: bool = True,
-                                  draw_borders: float = 1.5):
+                                  draw_borders: float = 1.5,
+                                  draw_max_sources: int | None = 10):
         """
         Estimate the peak density using KDE.
 
@@ -2660,43 +3025,189 @@ class Pipeline:
 
         Parameters
         ----------
+        sample_name : str | list[str] | None, optional
+            Sample name(s) to process. ``None`` processes all sources.
         free_cpus : int, optional
             Number of CPUs to leave free (default 1).
+        max_processing_batches_order : int, optional
+            Maximum number of batches buffered for processing (default 3).
+        max_secondary_pbars : int, optional
+            Maximum number of secondary progress bars (default 3).
         draw : bool, optional
             Whether to draw the resulting peak densities (default True).
         draw_borders : float, optional
             m/z window (in m/z units) around the random peak used for
             drawing (default 1.5).
+        draw_max_sources : int | None, optional
+            Maximum number of sources to draw (default 10).
 
         Raises
         ------
         FileNotFoundError
             If the peaklists file does not exist; run :meth:`peakpick` first.
         """
-        prepdata = self.prepdata
-        source = prepdata._datasource
-        save_path = prepdata._default_save_path('peaks_density.hdf5')
+        ds_samples = list(self.ds.sources.keys())
+        if sample_name is None:
+            sample_name = ds_samples
+        else: 
+            if isinstance(sample_name, str):
+                sample_name = [sample_name]
+            sample_name = list(dict.fromkeys(sample_name))
+            available = self.ds.sources.keys()
+            missing = set(sample_name) - available
+            if missing:
+                warnings.warn(
+                    f"Unknown sample_name(s): {sorted(missing)}. "
+                    f"Available: {list(self.ds.sources.keys())}"
+                )
+            sample_name = [s for s in sample_name if s in available]
+        missing_peaklists = [
+            name for name in sample_name
+            if not os.path.exists(self.ds.sources[name].peaklists_path)
+        ]
+        if missing_peaklists:
+            raise FileNotFoundError(
+                "Peaklists are missing for: "
+                f"{missing_peaklists}. Run peakpick() first."
+            )
         
-        if os.path.exists(save_path):
-            os.remove(save_path)
+        cpu_num = max(1, cpu_count() - free_cpus)
+
+        main_pbar = tqdm(total=len(sample_name), desc="Samples peak density estimates", unit="sample")
+        pbar_conf = ProgressConfig(max_secondary=max_secondary_pbars)
+        mp_man = MultiProcessorManager(main_pbar, 
+                                       cpu_num, 
+                                       max_processing_batches_order, 
+                                       pbar_conf)
+        mp_man.set_batching_thread(Pipeline._peaklists_batcher,
+                                   self.ds,
+                                   sample_name)
+        X_buff = {}
+        Y_buff = {}
+        try:
+            for file_id, roi, segment in mp_man:
+                job = mp_man.jobs.get(file_id)
+                jmeta = job.meta
+                path = jmeta["peaks_density_save_path"]
+                if job is None:
+                    continue
+
+                if job.writer is None:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    if os.path.exists(path):
+                        os.remove(path)
+                    job.writer = File(path, "a")
+                
+                if segment is None: # Skipped ROI marker
+                    job.writer.create_dataset(f"{roi}/mz", data=np.array([]))
+                    job.writer.create_dataset(f"{roi}/peaks_density", data=np.array([]))
+                    if mp_man.finish_part(file_id):
+                        mp_man.release_job(file_id)
+                    continue
+
+                part = job.parts[roi]
+                if part is None:
+                    continue
+
+                if part.pbar is None:
+                    mp_man.create_secondary_pbar(
+                        file_id, roi,
+                        desc=f"{jmeta['sample_name']} roi {roi} KDE",
+                        unit="segments",
+                    )
+                key = (file_id, roi)
+                X_buff.setdefault(key, {})
+                Y_buff.setdefault(key, {})
+                n = len(X_buff[key])
+                X_buff[key][n], Y_buff[key][n] = segment
+                if mp_man.secondary_pbar_update(file_id, roi):
+                    X, Y = _merge_kde_segments(X_buff.pop(key), Y_buff.pop(key))
+                    job.writer.create_dataset(f"{roi}/mz", data=X)
+                    job.writer.create_dataset(f"{roi}/peaks_density", data=Y)
+
+                    if mp_man.finish_part(file_id):
+                        self.ds.sources[jmeta['sample_name']].dump_kde_configs()
+                        mp_man.release_job(file_id)
+        finally:
+            mp_man.close()
         
-        peaklists_path = prepdata._default_save_path('peaklists.hdf5')
-        
-        if not os.path.exists(peaklists_path):
-            raise FileNotFoundError(f"Peaklists file {peaklists_path} does not exist. Please run peakpicking first")
-        roi_metadata = source.roi_metadata
-        cpu_num = cpu_count() - free_cpus
-        roi_kde_configs = prepdata.roi_kde_configs
-        with File(save_path, 'w') as f:
+        if draw:
+            if draw_max_sources is None:
+                draw_max_sources = len(self.ds.sources)
+            for n_source, source_name in enumerate(sample_name):
+                prepdata = self.ds.sources[source_name]
+                if n_source >= draw_max_sources:
+                    break
+                print(f"Drawing peak density for {source_name}")
+                for roi in prepdata.rois:
+                    Drawer(prepdata).draw_peak_density(roi, draw_borders)        
+    
+    @staticmethod
+    def _peaklists_batcher(mp_man: MultiProcessorManager,
+                            ds: DataSet,
+                            sample_name: list[str]):
+        """Producer that submits KDE peak-density jobs to the manager.
+
+        For every ROI of the selected samples it prepares the KDE segments and
+        enqueues partials that compute the peak probability distribution.
+
+        Parameters
+        ----------
+        mp_man : MultiProcessorManager
+            Manager that executes and tracks the batches.
+        ds : DataSet
+            Dataset containing the sources to process.
+        sample_name : list of str
+            Names of the samples to process.
+        """
+        for sample, prepdata in ds.sources.items():
+
+            datasource = prepdata._datasource
+            if sample not in sample_name:
+                continue
+            roi_metadata = datasource.roi_metadata
+            file_id = mp_man.get_id()
+            mp_man.register_job(job_id = file_id,
+                    n_parts = len(prepdata.rois),
+                    meta = {"peaks_density_save_path": datasource._default_save_path("peaks_density.hdf5"),
+                            "sample_name": datasource.sample_name})
             for roi in prepdata.rois:
-                peaklist = source.peaklists(roi)
-                roi_peak_density = _compute_KDE(peaklist, roi_metadata.loc[roi,"discret_coeffs"], cpu_num, **roi_kde_configs[roi].to_dict)
-                f.create_dataset(f"{roi}/mz", data=roi_peak_density[0])
-                f.create_dataset(f"{roi}/peaks_density", data=roi_peak_density[1])
-        prepdata.dump_kde_configs()
-        for roi in prepdata.rois:
-            if draw:
-                Drawer(self.prepdata).draw_peak_density(roi, draw_borders)
+                prepared_segment_probability_distribution = partial(_run_with_file_ids, segment_probability_distribution, (file_id, roi))
+                roi_kde_configs = prepdata.roi_kde_configs[roi]
+                KDE_func = _get_kde_func(roi_kde_configs.KDE_algo)
+                KD_kernel = roi_kde_configs.KD_kernel
+
+                discret_coeffs = roi_metadata.loc[roi,"discret_coeffs"]
+                peaklists = datasource.peaklists(roi)
+                
+                if peaklists.empty:
+                    mp_man.warn(f"Peaks list is empty for sample {datasource.sample_name} ROI {roi}")
+                    if not mp_man.batch_queue_put((_skipped_roi_marker, [(file_id, roi)])):
+                        return
+                    continue
+
+                segments = _prepare_kde_segments(peaklists, 
+                                                 discret_coeffs,
+                                                 KD_bandwidth=roi_kde_configs.KD_bandwidth, 
+                                                 bwc=roi_kde_configs.bwc,
+                                                 account_mzscale=roi_kde_configs.account_mzscale,
+                                                 split_mz_min=roi_kde_configs.split_mz_min,
+                                                 split_peaks_min=roi_kde_configs.split_peaks_min)
+                if not segments:
+                    mp_man.warn(f"No KDE segments for {datasource.sample_name} ROI {roi}")
+                    mp_man.add_part(file_id, roi, 0)
+                    if not mp_man.batch_queue_put((_skipped_roi_marker, [(file_id, roi)])):
+                        return
+                    continue
+                
+                mp_man.add_part(file_id, 
+                                roi, 
+                                len(segments))
+                partial_worker = partial(prepared_segment_probability_distribution, KDE_func, KD_kernel, discret_coeffs)
+                if not mp_man.batch_queue_put((partial_worker, segments)):
+                    return
+            prepdata.dump_kde_configs()
+        mp_man.batch_queue_put(None)
 
     @staticmethod
     def feature_matrix(dataset: DataSet,
@@ -2730,9 +3241,13 @@ class Pipeline:
         ----------
         dataset : DataSet
             The dataset whose sources are aggregated.
-        rois : dict[str, list[str]], optional
-            Mapping of ``{sample_name: [roi_name, ...]}``. Samples missing
-            from the dict use all of their ROIs. Default ``{}``.
+        samples : list[str] | None, optional
+            Sample name(s) to aggregate. ``None`` includes all samples.
+        rois : str | list[str] | None, optional
+            ROI name(s) to aggregate. ``None`` includes all ROIs.
+        sample_rois_map : dict[str, list[str]] | None, optional
+            Explicit mapping of ``{sample_name: [roi_name, ...]}``. When
+            provided it takes precedence over *samples* and *rois*.
         countf : int, optional
             Minimum absolute occurrence count for a peak to be kept
             (default 10).
@@ -2938,6 +3453,12 @@ class Pipeline:
                 feature_matrix_sorted = feature_matrix.sort_index()
 
                 def _spectrum_candidates(roi_name):
+                    """Return candidate spectrum indices for *roi_name*.
+
+                    When drawing a specific peak, only spectra containing that
+                    m/z are returned; otherwise every spectrum of the ROI is a
+                    candidate.
+                    """
                     roi_matrix = feature_matrix_sorted.loc[(rand_ds_name, roi_name)]
                     if borders_kind == 'peak':
                         mask = roi_matrix['mz'] == peak_mz
@@ -3112,139 +3633,45 @@ class Pipeline:
             
         return feature_matrix
     
-    def _multistream_pipeline(self,
-                              process_wrapper: Callable,
-                              roi: str,
-                              cpu_num: int = 1,
-                              Ram_GB_limit: int = 2,
-                              dtypeconv:  np.dtype | str | None = None,
-                              idxs: Indexator | SliceIndexator | int | None = None):
-        """Generator that runs a processing step over a ROI using multiprocessing.
-
-        First resolves the per-ROI pipeline functions from the configuration
-        and yields the common m/z scale together with the peak-list column
-        headers. It then splits the requested spectrum indices into batches
-        that fit within the RAM budget and yields the result of
-        ``process_wrapper`` for every batch, processed in parallel.
-
-        Parameters
-        ----------
-        process_wrapper : Callable
-            One of ``_procfunc_wrapper``, ``_peakpick_wrapper``, or
-            ``_alldata_wrapper``, defining which step to run.
-        roi : str
-            The ROI to process.
-        cpu_num : int, optional
-            Number of processes to use. Default ``1``.
-        Ram_GB_limit : int, optional
-            RAM limit in GB for batch sizing. Default ``2``.
-        dtypeconv : numpy.dtype or str or None, optional
-            Data type conversion for processing. Default ``None``.
-        idxs : Indexator | SliceIndexator | int | None, optional
-            Spectrum indices to process. If ``None``, all the indices of the
-            ROI are used. Default ``None``.
-
-        Yields
-        ------
-        object
-            The first yielded value is ``(mz, headers_list)``; subsequent
-            values are the per-batch results returned by ``process_wrapper``.
-        """
-        datasource = self._datasource
-        if dtypeconv is None:
-            dtypeconv = datasource.metadata.iloc[0]["dtype_raw"]
-        dtypeconv = np.dtype(dtypeconv)
-        roi_metadata = datasource.roi_metadata
-        rmeta = roi_metadata.loc[roi]
-        if idxs is None:
-            idxs = rmeta["idxroi"]
-        # Get per-ROI PipelineConfigurator pipeline functions and its configs from PreparedDataSource
-        roi_configs = self.roi_configs[roi]
-        preprocess_function = roi_configs._preprocess_function
-        
-        mz = None
-        headers_list = None
-        size_per_spec = None
-        if preprocess_function:
-            mz, headers_list, internal_configs = preprocess_function(datasource, roi, rmeta, roi_configs)
-            if mz is None and datasource.loader.dcont:
-                mz = datasource.loader.mz_scale_cont
-        else:
-            if datasource.loader.dcont:
-                mz = datasource.loader.mz_scale_cont
-
-        if process_wrapper.__name__ == "_procfunc_wrapper":
-            internal_configs['process_pipeline']= roi_configs._process_function
-            wrapper_configs = roi_configs.get_step_configs("process")
-        elif process_wrapper.__name__ in ["_peakpick_wrapper","_alldata_wrapper"]:
-            internal_configs['process_pipeline']  = roi_configs._process_function
-            internal_configs['peakpick_function']  = roi_configs._peakpick_function
-            wrapper_configs = {"peakpick":roi_configs.get_step_configs("peakpick"), 
-                               "process":roi_configs.get_step_configs("process")}
-        else:
-            raise ValueError("Unknown process_wrapper function")
-
-        yield mz, headers_list # mz common mz to spectra, if mz is not common, None is returned. Headers list for peaklists.
-
-        partial_worker = partial(process_wrapper,
-            datasource = datasource,
-            configs = wrapper_configs,
-            dtypeconv = dtypeconv,
-            **internal_configs
-            )
-        
-
-        if isinstance(idxs, (int,np.integer)):
-            yield partial_worker(np.asarray([idxs,idxs+1]))
-        else:
-            if mz is not None:
-                size_per_spec = len(mz)
-            idxs_batches = datasource.split_idxs(idxs = idxs,
-                                                 cpu_count=cpu_num, 
-                                                 Ramcap_GB = Ram_GB_limit, 
-                                                 size_per_spec = size_per_spec)
-            with Pool(cpu_num) as p:
-                for data in tqdm(p.imap_unordered(partial_worker, idxs_batches), total=len(idxs_batches), unit = 'batch', desc = f'Processing ROI {roi}'):
-                    yield data
-
-    def _default_save_path(self, suffix = "", prefix = ""):
-        """
-        Delegate to the underlying datasource's default save-path helper.
-
-        Parameters
-        ----------
-        suffix : str, optional
-            File suffix/name appended to the base path (default ``""``).
-        prefix : str, optional
-            File prefix prepended to the base path (default ``""``).
-
-        Returns
-        -------
-        str
-            The resolved output file path.
-        """
-        return self._datasource._default_save_path(suffix, prefix)
-    def _filter_roi_segments(self,
+    def _filter_roi_segments(datasource: DataSource,
                              roi: str,
                              allowed_indices: np.ndarray | None = None,
-                             allowed_coords: list[dict]| dict | None = None):
+                             allowed_coords: list[dict]| dict | None = None,
+                             log: Callable[[str], None] | None = None):
         """
         Filter the ROI segments to only include those that are allowed.
 
         Parameters
         ----------
+        datasource : DataSource
+            The data source whose ROI segments are filtered.
+        roi : str
+            ROI name to filter.
         allowed_indices : np.ndarray | None, optional
             The indices of the allowed ROI segments.
         allowed_coords : list[dict] | dict | None, optional
             The coordinates of the allowed ROI segments.
+        log : Callable[[str], None] | None, optional
+            Logger used for progress/notice messages. When ``None``, messages
+            are printed.
 
         Returns
         -------
-        np.ndarray
-            The filtered ROI index segments.
+        np.ndarray or list or None
+            The filtered ROI index segments, an empty list when nothing is
+            allowed, or ``None`` when no filtering was requested.
         """
-        datasource = self._datasource
+        # datasource = self._datasource
         roi_metadata = datasource.roi_metadata
+
+        def _emit(message: str) -> None:
+            """Emit *message* through the caller's logger, or ``print`` if absent."""
+            # Prefer the caller's logger so active progress bars are not broken;
+            # fall back to a plain print when no logger was supplied.
+            if log is not None:
+                log(message)
+            else:
+                print(message)
 
         idxs = None
         
@@ -3260,7 +3687,7 @@ class Pipeline:
                         if intersect_start < intersect_end:
                             new_idxs.append((intersect_start, intersect_end))
                 if not new_idxs:
-                    warnings.warn(f"No allowed indices for ROI {roi}. Returning empty list.")
+                    _emit(f"No allowed indices for ROI {roi}. Returning empty list.")
                     return []
                 else:
                     idxs = new_idxs
@@ -3284,10 +3711,10 @@ class Pipeline:
                         loc_coords = loc_coords.loc[loc_coords_bool]
                     new_idxs.update(loc_coords.index)
                 if not new_idxs:
-                    warnings.warn(f"No allowed coordinates for ROI {roi}. Returning empty list.")
+                    _emit(f"No allowed coordinates for ROI {roi}. Returning empty list.")
                     return []
                 idxs = np.asarray(_index_to_segment(sorted(new_idxs)))
-            print(f"ROI {roi}: {total_spectra} → {Indexator(idxs).count} spectra (after coordinate/index filtering)")
+            _emit(f"Sample {datasource.sample_name} ROI {roi}: {total_spectra} → {Indexator(idxs).count} spectra (after coordinate/index filtering)")
         return idxs
 
     @staticmethod
@@ -3378,9 +3805,10 @@ class Pipeline:
         batch_iter = datasource.get_spectra_stream(Indexator(idxs))
         for n, (_mz, raw_intensity) in enumerate(batch_iter):
             _mz, proc_intensity = process_function(_mz, raw_intensity, proc_configs, **internal_proc_configs)
-            peaklists[n] = peakpick_function(_mz, np.asarray(proc_intensity, dtype=dtypeconv).squeeze(), idxs_list[n], peakpick_configs, **internal_peakpick_configs)
+            proc_intensity = np.atleast_1d(np.asarray(proc_intensity, dtype=dtypeconv))
+            peaklists[n] = peakpick_function(_mz, proc_intensity, idxs_list[n], peakpick_configs, **internal_peakpick_configs)
 
-        return np.vstack(tuple(peaklists.values()))
+        return np.vstack(tuple(peaklists.values())) if len(peaklists) > 0 else np.array([])
     
     @staticmethod
     def _alldata_wrapper(idx: Indexator | SliceIndexator | tuple| np.ndarray | int,
@@ -3425,7 +3853,7 @@ class Pipeline:
         internal_peakpick_configs = internal_configs['peakpick']
 
         peaklists = {}
-        if isinstance(idx, int):
+        if isinstance(idx, (int,np.integer)):
             idx = np.asarray([idx,idx+1], dtype=np.int64)
         idxs_list = list(Indexator(idx))
         batch_iter = datasource.get_spectra_stream(Indexator(idx))
@@ -3438,3 +3866,66 @@ class Pipeline:
             proc_intensity[i] = _intensity
             peaklists[i] = peakpick_function(_mz, np.asarray(_intensity, dtype=dtypeconv).squeeze(), idxs_list[n], peakpick_configs, **internal_peakpick_configs)
         return proc_mz, proc_intensity, np.vstack(tuple(peaklists.values()))
+    @staticmethod
+    def _prepare_roi_worker(prepdata: PreparedDataSource,
+                       roi: str,
+                        process_wrapper: Callable,
+                        process_wrapperType: ProcessType,
+                        **kwargs):
+        """Prepare the per-ROI configuration and execute a processing batch.
+
+        Runs the preprocessing function for *roi* (if any), resolves the m/z
+        scale, then delegates to *process_wrapper* with the appropriate
+        configuration for the requested processing stage.
+
+        Parameters
+        ----------
+        prepdata : PreparedDataSource
+            Prepared source holding the per-ROI configuration.
+        roi : str
+            ROI name to process.
+        process_wrapper : Callable
+            Function executed for the prepared batch.
+        process_wrapperType : ProcessType
+            Selects the processing stage (e.g. ``"process"``, ``"peakpick"``).
+        **kwargs
+            Extra arguments forwarded to *process_wrapper*.
+
+        Returns
+        -------
+        Any
+            The result produced by *process_wrapper*.
+        """
+        datasource = prepdata._datasource
+        roi_configs = prepdata.roi_configs[roi]
+        preprocess_function = roi_configs._preprocess_function
+        mz = None
+        headers_list = None
+        internal_configs = {}
+        if preprocess_function:
+            mz, headers_list, internal_configs = preprocess_function(datasource, roi, roi_configs)
+            if mz is None and datasource.loader.dcont:
+                mz = datasource.loader.mz_scale_cont
+        else:
+            if datasource.loader.dcont:
+                mz = datasource.loader.mz_scale_cont
+        
+        if process_wrapperType == "process":
+            internal_configs['process_pipeline']= roi_configs._process_function
+            wrapper_configs = roi_configs.get_step_configs("process")
+
+        elif process_wrapperType in ['peakpick','alldata']:
+            internal_configs['process_pipeline']  = roi_configs._process_function
+            internal_configs['peakpick_function']  = roi_configs._peakpick_function
+            wrapper_configs = {"peakpick":roi_configs.get_step_configs("peakpick"), 
+                                "process":roi_configs.get_step_configs("process")}
+        else:
+            raise ValueError("Unknown process_wrapper function")
+        partial_worker = partial(process_wrapper,
+                        datasource = datasource,
+                        configs = wrapper_configs,
+                        **internal_configs,
+                        **kwargs
+                        )
+        return mz, headers_list, partial_worker
+

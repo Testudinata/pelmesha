@@ -427,8 +427,10 @@ def mspeaks_KD(X: np.ndarray,
 
     Returns
     -------
-    np.ndarray
-        X, left_min, right_min, pY_array
+    tuple of np.ndarray
+        ``(X, left_min, right_min, pY_array)`` — the m/z centres of the
+        detected peaks, their left/right bin edges, and the corresponding
+        density values at those centres.
     """
     X = np.asarray(X)
     Y = np.asarray(Y)
@@ -915,6 +917,20 @@ def show_df(dataframe, title=""):
         
 @njit(cache=True)
 def _prepend(arr, number):
+    """Return a new array with *number* inserted at the front.
+
+    Parameters
+    ----------
+    arr : np.ndarray
+        Source array.
+    number : Any
+        Value to prepend (cast to ``arr.dtype``).
+
+    Returns
+    -------
+    np.ndarray
+        Array of length ``len(arr) + 1``.
+    """
     result = np.empty(len(arr) + 1, dtype=arr.dtype)
     result[0] = number
     result[1:] = arr
@@ -922,6 +938,20 @@ def _prepend(arr, number):
     return result
 @njit(cache=True)
 def _append(arr, number):
+    """Return a new array with *number* appended at the end.
+
+    Parameters
+    ----------
+    arr : np.ndarray
+        Source array.
+    number : Any
+        Value to append (cast to ``arr.dtype``).
+
+    Returns
+    -------
+    np.ndarray
+        Array of length ``len(arr) + 1``.
+    """
     result = np.empty(len(arr) + 1, dtype=arr.dtype)
     result[:-1] = arr
     result[-1] = number
@@ -972,10 +1002,13 @@ def _snr_filter(mz: np.ndarray[float],
     SNR_threshold : float
         Minimum signal-to-noise ratio for a peak to be kept.
     noise_mz_width : float, optional
-        Width of the noise window. When ``discret_coeffs`` is None, this
-        is interpreted as a point count. Default is ``9.0``.
+        Width of the noise window, interpreted as a point count. Default is
+        ``9.0``.
     noise_est_iter : int, optional
         Number of noise-estimation refinement iterations. Default is ``3``.
+    non_plaetau_bool : np.ndarray (bool), optional
+        Optional pre-computed mask of non-plateau points. When provided it is
+        updated in place; otherwise an all-``True`` mask is created.
 
     Returns
     -------
@@ -1086,7 +1119,7 @@ def _snr_filter(mz: np.ndarray[float],
                                                     mz_half,
                                                     xsize)
                 
-                if psl_left[ind] != sl_left and psl_right[ind] != sl_right:
+                if psl_left[ind] != sl_left or psl_right[ind] != sl_right:
                     noise_mean[ind], noise_std[ind] = _snr_window_stats(intens,
                                                                         noise_bool,
                                                                         pext_left,
@@ -1450,6 +1483,10 @@ def _peakpicker_core(mz: np.ndarray,
     # crash a worker process under multiprocessing.
     float_threshold = np.finfo(intens.dtype).eps * 10.0
     if resampled_discontinuous:
+        if intens.size < 2:
+            empty_f64 = np.empty(0, dtype=np.float64)
+            return (empty_f64, empty_f64, empty_f64, empty_f64,
+                    empty_f64, empty_f64, empty_f64, empty_f64, empty_f64)
         non_zero_plaetau_mask = intens > float_threshold
         valley_dots = np.abs(intens[1:] - intens[:-1]) > float_threshold
         non_zero_plaetau_mask[1:-1] = non_zero_plaetau_mask[1:-1] | valley_dots[:-1] | valley_dots[1:]
@@ -1640,6 +1677,18 @@ def _peakpicker_core(mz: np.ndarray,
     return mz[pmz_array], pint_array, areas, SNR, mz[left_min], mz[right_min], fwhm, noise_std, noise_mean
 
 def _index_to_segment(arr):
+    """Group a sorted array of consecutive indices into ``(start, end)`` ranges.
+
+    Parameters
+    ----------
+    arr : iterable of int
+        Sorted integer indices.
+
+    Returns
+    -------
+    list of tuple
+        List of half-open ``(start, end)`` segments covering *arr*.
+    """
     ranges = []
     for _, group in groupby(enumerate(arr), lambda pair: pair[1] - pair[0]):
         group_list = list(group)
@@ -1654,7 +1703,32 @@ def _compute_max_with_ext_correction(mz: np.ndarray,
                                     intens: np.ndarray,
                                     left_min: np.ndarray,
                                     right_min: np.ndarray):
-    
+    """Locate peak maxima and correct boundaries for plateau/gap artefacts.
+
+    For each peak the apex (maximum intensity and its index) is found within
+    ``[left_min, right_min]``. Wide peaks whose left/right flanks contain
+    plateaus or unusually large m/z gaps have their boundaries tightened so
+    the reported peak extent reflects the real signal. A mask of points that
+    belong to a plateau is also returned.
+
+    Parameters
+    ----------
+    mz : np.ndarray
+        The m/z scale.
+    intens : np.ndarray
+        The intensity values aligned with *mz*.
+    left_min : np.ndarray
+        Left boundary index of each peak (modified in place).
+    right_min : np.ndarray
+        Right boundary index of each peak (modified in place).
+
+    Returns
+    -------
+    tuple
+        ``(pmz_array, pint_array, left_min, right_min, non_plaetau_bool)``
+        where ``pmz_array`` holds apex indices and ``pint_array`` the apex
+        intensities.
+    """
     # Compute max for every peak
     n_peaks = left_min.size
     pint_array = np.empty(n_peaks,dtype=np.float64)
@@ -1724,10 +1798,25 @@ def _compute_max_with_ext_correction(mz: np.ndarray,
     return pmz_array, pint_array, left_min, right_min, non_plaetau_bool
 
 @njit(cache=True)
-def _compute_max(intens: np.ndarray, 
-                 left_min: np.ndarray, 
+def _compute_max(intens: np.ndarray,
+                 left_min: np.ndarray,
                  right_min: np.ndarray):
-    
+    """Find the apex intensity and index of each peak.
+
+    Parameters
+    ----------
+    intens : np.ndarray
+        The intensity values.
+    left_min : np.ndarray
+        Left boundary index of each peak.
+    right_min : np.ndarray
+        Right boundary index of each peak.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        ``(pmz_array, pint_array)`` — apex indices and apex intensities.
+    """
     n_peaks = left_min.size
     pint_array = np.empty(n_peaks,dtype=np.float64)
     pmz_array = np.empty(n_peaks,dtype=np.int64)

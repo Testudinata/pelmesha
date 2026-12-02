@@ -1,6 +1,5 @@
 import os
 import re
-
 import numpy as np
 from numpy.polynomial.polynomial import polyval
 from numpy.polynomial import Polynomial
@@ -596,12 +595,18 @@ class DataSource:
         Handles both continuous (TOF) and discontinuous (Orbitrap) data types,
         automatically detecting the data type and applying appropriate interpolation.
 
-        :param idxs: Spectrum indices or ROI name. If ``None`` and only one ROI exists, uses that ROI.
+        :param roi: ROI name to average over. If ``None`` and only one ROI exists,
+            that ROI is used.
+        :param idxs: Spectrum indices to average over. If ``None``, all spectra of
+            the selected ROI are used.
         :param mz_range: Optional ``(mz_min, mz_max)`` tuple to restrict the m/z range.
-        :type idxs: str or np.ndarray or None
+        :type roi: str or None
+        :type idxs: np.ndarray or None
         :type mz_range: tuple or None
-
+        
         :return: Tuple ``(mz_scale, mean_intensity)`` where both are 1-D numpy arrays.
+            If the requested m/z window contains no data points, two empty arrays
+            are returned so callers can detect the "no data in window" case.
         :rtype: tuple
         """
         full_roi = False
@@ -739,7 +744,9 @@ class DataSource:
                 # return mz_scale, mean_intensity
 
             else:
-                stats = pd.DataFrame(np.vstack([np.concatenate(batch_mz, axis=0), np.concatenate(batch_intens, axis=0)]).T, columns=['mz','intensities']).groupby('mz')['intensities'].agg(['sum', 'count'])
+                stats = pd.DataFrame(np.vstack([np.concatenate(batch_mz, axis=0), 
+                                                np.concatenate(batch_intens, axis=0)]).T, 
+                                    columns=['mz','intensities']).groupby('mz')['intensities'].agg(['sum', 'count'])
                 batch_mz = []
                 batch_intens = []
                 for idxs_batch in idxs_batches:
@@ -752,7 +759,10 @@ class DataSource:
                             intens = intens[mz_range_slice]
                         batch_mz.append(mz)
                         batch_intens.append(intens)
-                    stats = stats.add(pd.DataFrame(np.vstack([np.concatenate(batch_mz, axis=0), np.concatenate(batch_intens, axis=0)]).T, columns=['mz','intensities']).groupby('mz')['intensities'].agg(['sum', 'count']), fill_value=0)
+                    stats = stats.add(pd.DataFrame(np.vstack([np.concatenate(batch_mz, axis=0), 
+                                                              np.concatenate(batch_intens, axis=0)]).T, 
+                                                   columns=['mz','intensities']).groupby('mz')['intensities'].agg(['sum', 'count']), 
+                                                   fill_value=0)
                 mz_scale = stats.index
                 mean_intensity = stats['sum']/stats['count']
                 # return stats.index, stats['sum']/stats['count']
@@ -762,7 +772,12 @@ class DataSource:
                 hdf5.create_dataset(f'mean_spectrum/{roi}', data = np.vstack((mz_scale, mean_intensity)))
         return mz_scale, mean_intensity
        
-    def split_idxs(self, idxs = None, d = None, cpu_count = 1, Ramcap_GB = None, size_per_spec = None):
+    def split_idxs(self, 
+                   idxs = None, 
+                   d = None, 
+                   cpu_count = 1, 
+                   Ramcap_GB = None, 
+                   size_per_spec = None):
         """
         Split spectrum indices into batches that fit within the RAM budget.
 
@@ -1319,7 +1334,18 @@ class loader_imzml_rust(BaseLoader):
     discontinuous and selects the appropriate loading strategy.
     """
     def __init__(self, file_path, rebuild_metadata=False, draw_mz_discretization: bool = False):
+        """Initialise the Rust-backed imzML loader and detect continuity.
 
+        Parameters
+        ----------
+        file_path : str
+            Path to the imzML file.
+        rebuild_metadata : bool, optional
+            If ``True``, force re-creation of the metadata file. Default ``False``.
+        draw_mz_discretization : bool, optional
+            Whether to draw the m/z discretization diagnostic plots.
+            Default ``False``.
+        """
         self.file_path = file_path
         source = rust_ImzMLParser(file_path)
         # Назначение функции подгрузки в зависимости от континуальности данных
@@ -1335,14 +1361,17 @@ class loader_imzml_rust(BaseLoader):
 
     @cached_property
     def source(self):
+        """Cached Rust imzML parser, re-opened lazily after unpickling."""
         return rust_ImzMLParser(self.file_path)
 
     def __getstate__(self):
+        """Return the picklable state without the cached parser."""
         state = self.__dict__.copy()
         state.pop('source', None)
         return state
 
     def __setstate__(self, state):
+        """Restore the instance state after unpickling."""
         self.__dict__.update(state)
 
     def get_spectra_stream(self, idxs):
@@ -1432,6 +1461,19 @@ class loader_imzml_rust(BaseLoader):
         return roi_list, roi_idx, np.vstack(poslog_specdata)
 
     def get_mz_stream(self, idxs=None):
+        """Lazily yield the m/z scales of multiple spectra.
+
+        Parameters
+        ----------
+        idxs : iterable or None, optional
+            Spectrum indices. If ``None``, all spectra are used.
+
+        Yields
+        ------
+        np.ndarray
+            The m/z scale of each spectrum (the shared continuous scale for
+            continuous data).
+        """
         if idxs is None:
             idxs = range(len(self.source.mzLengths))
         if self.dcont:
@@ -1442,19 +1484,69 @@ class loader_imzml_rust(BaseLoader):
                 yield self.source.getspectrum(idx)[0]
 
     def get_intensities_stream(self, idxs):
+        """Lazily yield the intensity arrays of multiple spectra.
+
+        Parameters
+        ----------
+        idxs : iterable
+            Spectrum indices.
+
+        Yields
+        ------
+        np.ndarray
+            The intensity array of each spectrum.
+        """
         for idx in idxs:
             yield self.source.getspectrum(idx)[1]
 
     def get_spectrum(self, idx):
+        """Load a single mass spectrum.
+
+        Parameters
+        ----------
+        idx : int
+            Spectrum index.
+
+        Returns
+        -------
+        tuple
+            ``(mz_array, intensity_array)``.
+        """
         return self.source.getspectrum(idx)
 
     def get_mz(self, idx=None):
+        """Return the m/z scale of a single spectrum.
+
+        For continuous data the shared scale is returned regardless of ``idx``.
+
+        Parameters
+        ----------
+        idx : int or None, optional
+            Spectrum index. Only used for discontinuous data.
+
+        Returns
+        -------
+        np.ndarray
+            The m/z scale.
+        """
         if self.dcont:
             return self.mz_scale_cont
         else:
             return self.source.getspectrum(idx)[0]
 
     def get_intensity(self, idx):
+        """Return the intensity array of a single spectrum.
+
+        Parameters
+        ----------
+        idx : int
+            Spectrum index.
+
+        Returns
+        -------
+        np.ndarray
+            The intensity array.
+        """
         return self.source.getspectrum(idx)[1]
     # #future 
     # def get_batch(self, idxs):
@@ -1462,6 +1554,22 @@ class loader_imzml_rust(BaseLoader):
     #     pass
 
     def get_metadata(self, draw=True):
+        """Extract metadata, ROI metadata, and coordinates from the imzML source.
+
+        Reads the ``_info.txt``/``_poslog.txt`` companion files when available;
+        otherwise falls back to the coordinates stored inside the imzML file.
+
+        Parameters
+        ----------
+        draw : bool, optional
+            If ``True``, display the m/z discretization diagnostic plots.
+            Default ``True``.
+
+        Returns
+        -------
+        tuple
+            ``(metadata, roi_metadata, specdata)`` dicts.
+        """
         metadata = {}
         roi_metadata = {}
         specdata = {}
@@ -1518,6 +1626,23 @@ class loader_imzml_rust(BaseLoader):
         return metadata, roi_metadata, specdata
 
     def get_spectrum_sizes(self, idxs=None) -> list:
+        """Return the number of data points of the given spectra.
+
+        Parameters
+        ----------
+        idxs : int, np.ndarray, SliceIndexator or None, optional
+            Spectrum indices. If ``None``, all spectra are used.
+
+        Returns
+        -------
+        list
+            List of spectrum sizes.
+
+        Raises
+        ------
+        ValueError
+            If ``idxs`` has an unsupported type.
+        """
         if idxs is None:
             return self.source.mzLengths
         else:
@@ -1534,10 +1659,22 @@ class loader_imzml_rust(BaseLoader):
                 raise ValueError("Invalid index type")
 
     def _get_physical_coordinates(self, idxs):
+        """Lazily yield the physical (x, y) coordinates of the given spectra.
+
+        Parameters
+        ----------
+        idxs : iterable
+            Spectrum indices.
+
+        Yields
+        ------
+        np.ndarray
+            The physical coordinate of each spectrum.
+        """
         for idx in idxs:
             yield self.source.get_physical_coordinates(idx)
 
-class loader_imzml(BaseLoader): 
+class loader_imzml(BaseLoader):
     """                         
     Loader for imzML mass spectrometry imaging data.
 
@@ -1573,12 +1710,15 @@ class loader_imzml(BaseLoader):
 
     @cached_property
     def source(self):
+        """Cached pyimzml parser instance, re-opened on demand after pickling."""
         return ImzMLParser(self.file_path)
     def __getstate__(self):
+        """Return the picklable state, excluding the non-picklable cached source."""
         state = self.__dict__.copy()
-        state.pop('source', None) 
+        state.pop('source', None)
         return state
     def __setstate__(self, state):
+        """Restore the instance state after unpickling (source is re-created lazily)."""
         self.__dict__.update(state)
     def get_spectra_stream(self, idxs):
         """
@@ -1924,14 +2064,17 @@ class loader_cdf(BaseLoader):
         self.create_metafile(rebuild_metadata=rebuild_metadata, draw=draw_mz_discretization)  # фактически метаданные находятся в самом cdf
     @cached_property
     def source(self):
+        """Cached xarray dataset, re-opened on demand after pickling."""
         return xr.open_dataset(self.file_path)
 
     def __getstate__(self):
+        """Return the picklable state, excluding the non-picklable cached dataset."""
         state = self.__dict__.copy()
         state.pop('source', None)
         return state
 
     def __setstate__(self, state):
+        """Restore the instance state after unpickling (source is re-opened lazily)."""
         self.__dict__.update(state)
 
     def close(self):
@@ -2168,6 +2311,7 @@ class DataManager():
     intensities, and metadata.
     """
     def __init__(self):
+        """Register the supported file-extension to loader mappings."""
         self._loaders = {
             'imzml': loader_imzml,
             # 'mzxml': loader_mzxml,

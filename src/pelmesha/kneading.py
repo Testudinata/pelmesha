@@ -13,7 +13,7 @@ from tqdm.auto import tqdm
 from functools import partial
 import pandas as pd
 import matplotlib.pyplot as plt
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pelmesha import PipelineConfigurator, DataSource
     from pelmesha.cookbook import Configs
@@ -29,7 +29,6 @@ _HEADERS = ["spectra_ind", "mz", "Intensity", "Area", "SNR",
 def preprocess_configuration_base(
     datasource: "DataSource",
     roi,
-    rmeta,
     configs: "Configs | PipelineConfigurator"):
     """Preprocess the configuration for a given ROI.
 
@@ -39,8 +38,6 @@ def preprocess_configuration_base(
         The data source.
     roi : int
         The ROI index.
-    rmeta : dict
-        The ROI metadata.
     configs : Configs or PipelineConfigurator
         Configuration object holding the per-step parameters.
 
@@ -100,6 +97,21 @@ def preprocess_configuration_base(
     return resampled_mz, headers_list, internal_configs
 
 def _build_headers(return_areas, snr_threshold):
+    """Build the peak-list column headers based on the enabled outputs.
+
+    Parameters
+    ----------
+    return_areas : bool
+        Whether peak areas are computed (adds the ``"Area"`` column).
+    snr_threshold : float or None
+        SNR threshold; when not ``None`` the ``"SNR"``, ``"Noise"`` and
+        ``"Mean noise"`` columns are included.
+
+    Returns
+    -------
+    list of str
+        The ordered list of column headers to emit.
+    """
     available = {"spectra_ind", "mz", "Intensity", "PextL", "PextR", "FWHM"}
     if return_areas:
         available.add("Area")
@@ -422,6 +434,23 @@ def smoothing(y: np.ndarray,
         return y
 
 def _movaver(y, window, cycles):
+    """Smooth a signal with a moving-average filter.
+
+    Parameters
+    ----------
+    y : np.ndarray
+        Input signal.
+    window : int
+        Window size in points; values below ``3`` or larger than the signal
+        return a copy unchanged.
+    cycles : int
+        Number of times the filter is applied.
+
+    Returns
+    -------
+    np.ndarray
+        The smoothed signal.
+    """
     if window < 3 or len(y) < window:
         return y.copy()
     
@@ -436,6 +465,25 @@ def _movaver(y, window, cycles):
     return y
 
 def _gaussian_filter(y, window, cycles, sigma=1.0):
+    """Smooth a signal with a Gaussian filter.
+
+    Parameters
+    ----------
+    y : np.ndarray
+        Input signal.
+    window : int
+        Window size in points; values below ``3`` or larger than the signal
+        return a copy unchanged.
+    cycles : int
+        Number of times the filter is applied.
+    sigma : float, optional
+        Standard deviation of the Gaussian kernel. Default ``1.0``.
+
+    Returns
+    -------
+    np.ndarray
+        The smoothed signal.
+    """
     from scipy.ndimage import gaussian_filter1d
     
     if window < 3 or len(y) < window:
@@ -447,6 +495,25 @@ def _gaussian_filter(y, window, cycles, sigma=1.0):
     return y
 
 def _savgol(y, window, cycles, order=3):
+    """Smooth a signal with a Savitzky-Golay filter.
+
+    Parameters
+    ----------
+    y : np.ndarray
+        Input signal.
+    window : int
+        Window length in points; must exceed *order* and fit the signal,
+        otherwise a copy is returned unchanged.
+    cycles : int
+        Number of times the filter is applied.
+    order : int, optional
+        Polynomial order of the filter. Default ``3``.
+
+    Returns
+    -------
+    np.ndarray
+        The smoothed signal.
+    """
     if window <= order or len(y) < window:
         return y.copy()
     
@@ -505,10 +572,13 @@ def peakpicker(mz: np.ndarray,
         The intensity values.
     spectra_ind : int
         Index of the current spectrum, written into the output peak list.
-    fwhm_filter : float or tuple or None, optional
-        Peak-width filter based on the full width at half maximum (FWHM).
-        A scalar keeps peaks wider than it; a ``(min, max)`` tuple keeps
-        peaks within that range. Default is ``None``.
+    fwhm_min : float or None, optional
+        Lower bound of the peak-width filter based on the full width at
+        half maximum (FWHM). Peaks narrower than this value are discarded.
+        Default is ``None`` (no lower bound).
+    fwhm_max : float or None, optional
+        Upper bound of the FWHM peak-width filter. Peaks wider than this
+        value are discarded. Default is ``None`` (no upper bound).
     fwhm_merge_factor : float or None, optional
         Merges peaks closer than ``FWHM * fwhm_merge_factor``. Default is ``None``.
 
@@ -545,8 +615,14 @@ def peakpicker(mz: np.ndarray,
         Width of the m/z window used to estimate the noise. Default is ``9.0``.
     return_areas : bool, optional
         Whether to compute and return the peak area. Default is ``True``.
-    headers : list of str, optional
-        Column headers used to order the returned peak properties.
+    resampled_discontinuous : bool, optional
+        Set to ``True`` when *mz*/*intens* come from a resampled
+        discontinuous spectrum, so points inserted into empty gaps are
+        excluded from the noise estimate. Default is ``False``.
+    headers : list of str or tuple of str, optional
+        Column headers used to order the returned peak properties. Only
+        headers with a computed property are kept, in this order.
+        Defaults to the module-level ``_HEADERS``.
 
     Returns
     -------
@@ -584,7 +660,7 @@ def peakpicker(mz: np.ndarray,
     props["PextL"] = pext_left
     props["PextR"] = pext_right
     props["FWHM"] = pfwhm
-    # headers = [h for h in headers if h in props]
+    headers = [h for h in headers if h in props]
     return np.column_stack([props[h] for h in headers])
 
 def peakpicker_legacy(mz,
@@ -872,6 +948,24 @@ def modify_raw_spectrum(mz,
     return mz, ints
 
 def crop_spectrum(mz, ints, low_mz=None, high_mz=None):
+    """Crop a spectrum to an m/z range.
+
+    Parameters
+    ----------
+    mz : np.ndarray
+        The m/z scale.
+    ints : np.ndarray
+        The intensity values aligned with *mz*.
+    low_mz : float, optional
+        Lower m/z bound (inclusive). ``None`` keeps the start of the spectrum.
+    high_mz : float, optional
+        Upper m/z bound (inclusive). ``None`` keeps the end of the spectrum.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        The cropped ``(mz, ints)`` pair.
+    """
     left = 0
     right = mz.size
     if low_mz is not None:
@@ -918,8 +1012,22 @@ def add_zero_points_to_peaks(mz: np.ndarray,
 def reduce_signal_to_zero(mz: np.ndarray,
                           ints: np.ndarray,
                           mz_segments_to_zero: list[tuple[float, float]]) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Reduce signal to zero
+    """Set the intensity to zero inside the requested m/z segments.
+
+    Parameters
+    ----------
+    mz : np.ndarray
+        The m/z scale.
+    ints : np.ndarray
+        The intensity values aligned with *mz*. A copy is made if the array
+        is read-only.
+    mz_segments_to_zero : list of tuple of float
+        ``(start, end)`` m/z segments whose intensities are zeroed.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        The ``(mz, ints)`` pair with the requested segments zeroed.
     """
     if not ints.flags.writeable:
         ints = ints.copy()
@@ -929,7 +1037,7 @@ def reduce_signal_to_zero(mz: np.ndarray,
         ints[idx_start:idx_end] = 0 
     return mz, ints
 
-def _compute_KDE(peaklist: pd.DataFrame,
+def _compute_KDE_old(peaklist: pd.DataFrame,
                 discret_coeffs: np.ndarray,
                 cpu_num: int = 1,
                 KD_bandwidth: str | float = 'fwhm',
@@ -1028,6 +1136,161 @@ def _compute_KDE(peaklist: pd.DataFrame,
     X_plot = X_plot[idx_sort] 
     Y_plot = Y_plot[idx_sort]
     return X_plot, Y_plot
+
+
+def _compute_KDE(peaklist: pd.DataFrame,
+                discret_coeffs: np.ndarray,
+                cpu_num: int = 1,
+                KD_bandwidth: str | float = 'fwhm',
+                bwc: float = 1.0,
+                KD_kernel: str = 'gaussian',
+                KDE_algo: str = 'Tree',
+                split_mz_min: float = 10.0,
+                split_peaks_min: int = 25,
+                account_mzscale: bool = True,
+                progress_bar: bool = True):
+    """Compute a kernel density estimate over the peaks of a peak list.
+
+    The peak list is first split into segments separated by large m/z gaps.
+    For every segment, the probability density of the peaks is estimated
+    with a KDE (FFT or tree based) using a bandwidth selected per peak
+    (e.g. derived from its FWHM). When ``account_mzscale`` is enabled, the
+    bandwidth is clamped so that it never falls below the local m/z
+    discretisation step (i.e. the smallest meaningful separation between two
+    neighbouring m/z points is respected). The per-segment densities are
+    then merged into a single m/z vs density grid.
+
+    Parameters
+    ----------
+    peaklist : pd.DataFrame
+        Peak list that must contain ``mz`` and ``FWHM`` columns.
+    discret_coeffs : np.ndarray
+        Polynomial coefficients describing the m/z discretisation step.
+    cpu_num : int, optional
+        Number of processes used for the per-segment density estimation.
+        Default ``1``.
+    KD_bandwidth : str or float, optional
+        Bandwidth selection method (``'fwhm'``, ``'mz_discret'``) or a fixed
+        float value. Default ``'fwhm'``.
+    bwc : float, optional
+        Multiplier applied to the selected/computed bandwidth.
+        Default ``1.0``.
+    KD_kernel : str, optional
+        KDE kernel name. Default ``'gaussian'``.
+    KDE_algo : str
+        KDE algorithm: ``'fft'`` or ``'tree'``. Default ``tree``.
+    split_mz_min : float, optional
+        Minimum m/z gap used to split peaks into separate segments.
+        Default ``10.0``.
+    split_peaks_min : int, optional
+        Minimum number of peaks required per segment. Default ``25``.
+    account_mzscale : bool, optional
+        Whether to account for the m/z discretisation when computing the
+        bandwidth. Default ``True``.
+    progress_bar : bool, optional
+        Whether to show a tqdm progress bar while estimating the density of
+        the segments. Default ``True``.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        ``(X_plot, Y_plot)`` — the common m/z grid and the corresponding
+        summed peak-density values.
+    """
+    segments = _prepare_kde_segments(
+        peaklist, discret_coeffs, KD_bandwidth, bwc,
+        account_mzscale, split_mz_min, split_peaks_min,
+    )
+    if not segments:
+        return np.array([]), np.array([])
+    
+    worker = partial(segment_probability_distribution,
+                    _get_kde_func(KDE_algo), KD_kernel, discret_coeffs)
+    Y_buf = {}
+    X_buf = {}
+    if cpu_num > 1:
+        with Pool(cpu_num) as p:
+            for n, (X_plot_segment, Y_plot_segment) in enumerate(tqdm(p.imap_unordered(worker, segments),
+                                                                        total=len(segments), unit="segment",
+                                                                        desc="Peak PDF calculation", disable= not progress_bar)):
+                Y_buf[n] = Y_plot_segment
+                X_buf[n] = X_plot_segment
+            
+    else:
+        for n, (X_plot_segment, Y_plot_segment) in enumerate(tqdm(map(worker, segments),
+                                                                total=len(segments), unit="segment",
+                                                                desc="Peak PDF calculation", disable= not progress_bar)):
+            Y_buf[n] = Y_plot_segment
+            X_buf[n] = X_plot_segment
+
+    return _merge_kde_segments(X_buf, Y_buf)
+
+def _get_kde_func(KDE_algo: str):
+    """Return the KDEpy class for the requested algorithm.
+
+    Parameters
+    ----------
+    KDE_algo : str
+        Algorithm name, case-insensitive (``"fft"`` or ``"tree"``).
+
+    Returns
+    -------
+    type
+        ``FFTKDE`` for ``"fft"`` or ``TreeKDE`` for ``"tree"``.
+
+    Raises
+    ------
+    ValueError
+        If *KDE_algo* is not a supported algorithm.
+    """
+    algo = KDE_algo.lower()
+    if algo == "fft":
+        return FFTKDE
+    if algo == "tree":
+        return TreeKDE
+    raise ValueError("Unknown KDE function")
+
+def _prepare_kde_segments(peaklist,
+                          discret_coeffs,
+                          KD_bandwidth="fwhm",
+                          bwc=1.0,
+                          account_mzscale=True,
+                          split_mz_min=10.0,
+                          split_peaks_min=25):
+    """
+    Preparing peaklist with batching into segments for KDE calculation
+    """
+    if peaklist is None or peaklist.empty:
+        warnings.warn("Peak list is empty, returning empty arrays for peaks PDF")
+        return []
+
+    df = peaklist.copy()          # не мутируем исходный пиклист
+    FWHM2sigma = FWHM_TO_SIGMA_FACTOR / 5
+    mz_model = Polynomial(discret_coeffs)
+
+    if KD_bandwidth == "fwhm":
+        df["KD_bandwidth"] = df["FWHM"] * FWHM2sigma * bwc
+        if account_mzscale:
+            mz_discret = mz_model(df["mz"])
+            low = df["KD_bandwidth"] < mz_discret
+            df.loc[low, "KD_bandwidth"] = (mz_discret[low] * bwc).astype(df["KD_bandwidth"].dtype)
+    elif KD_bandwidth == "mz_discret":
+        df["KD_bandwidth"] = mz_model(df["mz"]) * bwc
+    else:
+        df["KD_bandwidth"] = KD_bandwidth * bwc
+
+    return split_pdtable_by_peaks_gap(
+        df, split_mz_min=split_mz_min, split_peaks_min=split_peaks_min
+    )
+
+def _merge_kde_segments(X_buf, Y_buf):
+    """Склейка результатов сегментов. Порядок не важен — сортируем по X."""
+    if not X_buf or not Y_buf:
+        return np.array([]), np.array([])
+    X = np.hstack(tuple(X_buf.values()))
+    Y = np.hstack(tuple(Y_buf.values()))
+    idx = np.argsort(X)
+    return X[idx], Y[idx]
 
 def segment_probability_distribution(KDE_func, KD_kernel, mz_discret_coeffs, KD_data):
     """Estimate the probability distribution of the peaks of one segment.
